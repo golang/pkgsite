@@ -7,14 +7,19 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
 	"cloud.google.com/go/civil"
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/database"
 	"golang.org/x/pkgsite/internal/derrors"
+	"golang.org/x/pkgsite/internal/middleware/stats"
 )
+
+const downloadHistoryWeeks = 52
 
 // MinDownloadDate is the earliest date for which download counts are collected.
 // It is a var for testing.
@@ -159,6 +164,8 @@ func (db *DB) UpsertModuleDownloads(ctx context.Context, infos []DownloadInfo) (
 		return err
 	}
 
+	// TODO(jba): create new partition if necessary.
+
 	return db.db.Transact(ctx, sql.LevelDefault, func(tx *database.DB) error {
 		// Reusing row across calls is safe because pgx's CopyFrom encodes each
 		// row before requesting the next one.
@@ -180,4 +187,99 @@ func (db *DB) UpsertModuleDownloads(ctx context.Context, infos []DownloadInfo) (
 		conflictColumns := []string{"module_path_id", "date"}
 		return tx.CopyUpsert(ctx, "module_downloads", columns, src, conflictColumns, "")
 	})
+}
+
+// GetModuleDownloads returns the 30-day download total, rank, and
+// weekly download counts for modulePath. When the module has downloads
+// within downloadHistoryWeeks ending on the latest processed date,
+// Weekly contains that many zero-padded rolling 7-day buckets ordered
+// oldest to newest (including weeks before MinDownloadDate); otherwise
+// Weekly is nil.
+//
+// If modulePath is empty, it returns an error wrapping derrors.InvalidArgument.
+// If no download data is available, it returns an error wrapping derrors.NotFound.
+func (db *DB) GetModuleDownloads(ctx context.Context, modulePath string) (_ *internal.ModuleDownloads, err error) {
+	defer derrors.WrapStack(&err, "GetModuleDownloads(ctx, %q)", modulePath)
+	defer stats.Elapsed(ctx, "GetModuleDownloads")()
+
+	if modulePath == "" {
+		return nil, fmt.Errorf("modulePath cannot be empty: %w", derrors.InvalidArgument)
+	}
+
+	var pathID int64
+	err = db.db.QueryRow(ctx, `SELECT id FROM paths WHERE path = $1`, modulePath).Scan(&pathID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("no row in paths table: %w", derrors.NotFound)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	endDate, ok, err := db.LatestDownloadDate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("no download date: %w", derrors.NotFound)
+	}
+
+	res := &internal.ModuleDownloads{}
+
+	// TODO: The rank subquery scans module_downloads_30d on every call. If this is
+	// too slow on production data, precompute rank in the module_downloads_30d
+	// materialized view using a window function.
+	const query30d = `
+		SELECT
+			d.downloads_30d,
+			1 + (SELECT COUNT(*) FROM module_downloads_30d WHERE downloads_30d > d.downloads_30d) AS rank
+		FROM module_downloads_30d d
+		WHERE d.module_path_id = $1
+	`
+	err = db.db.QueryRow(ctx, query30d, pathID).Scan(&res.Downloads30d, &res.Rank)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	const totalDays = downloadHistoryWeeks * 7
+	startDate := endDate.AddDays(-(totalDays - 1))
+
+	weekly := make([]internal.WeeklyDownloads, downloadHistoryWeeks)
+	for i := range downloadHistoryWeeks {
+		weekly[i].WeekStart = startDate.AddDays(i * 7).In(time.UTC)
+	}
+
+	const historyQuery = `
+		SELECT date, downloads
+		FROM module_downloads
+		WHERE module_path_id = $1 AND date >= $2 AND date <= $3
+	`
+	hasHistory := false
+	err = db.db.RunQuery(ctx, historyQuery, func(rows *sql.Rows) error {
+		var (
+			d  civil.Date
+			dl int64
+		)
+		if err := rows.Scan(&d, &dl); err != nil {
+			return err
+		}
+		dayOffset := d.DaysSince(startDate)
+		if dayOffset >= 0 && dayOffset < totalDays {
+			weekIdx := dayOffset / 7
+			weekly[weekIdx].Downloads += dl
+			if dl > 0 {
+				hasHistory = true
+			}
+		}
+		return nil
+	}, pathID, startDate.In(time.UTC), endDate.In(time.UTC))
+	if err != nil {
+		return nil, err
+	}
+	if hasHistory {
+		res.Weekly = weekly
+	}
+	if res.Rank == 0 && len(res.Weekly) == 0 {
+		return nil, fmt.Errorf("no rank or weekly data: %w", derrors.NotFound)
+	}
+	return res, nil
 }

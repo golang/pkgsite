@@ -28,6 +28,7 @@ var errNotImplemented = fmt.Errorf("not implemented: %w", derrors.Unsupported)
 type FakeDataSource struct {
 	modules    map[module.Version]*internal.Module
 	importedBy map[string][]string
+	downloads  map[string]*internal.ModuleDownloads
 }
 
 // New returns an initialized FakeDataSource.
@@ -35,6 +36,7 @@ func New() *FakeDataSource {
 	return &FakeDataSource{
 		modules:    make(map[module.Version]*internal.Module),
 		importedBy: make(map[string][]string),
+		downloads:  make(map[string]*internal.ModuleDownloads),
 	}
 }
 
@@ -666,4 +668,22 @@ func (ds *FakeDataSource) InsertModule(ctx context.Context, m *internal.Module, 
 
 func (ds *FakeDataSource) UpsertVersionMap(ctx context.Context, vm *internal.VersionMap) error {
 	return errNotImplemented
+}
+
+// SetModuleDownloads sets download statistics for a module in the FakeDataSource.
+func (ds *FakeDataSource) SetModuleDownloads(modulePath string, md *internal.ModuleDownloads) {
+	ds.downloads[modulePath] = md
+}
+
+// GetModuleDownloads returns download statistics for the given module.
+func (ds *FakeDataSource) GetModuleDownloads(ctx context.Context, modulePath string) (*internal.ModuleDownloads, error) {
+	if modulePath == "" {
+		return nil, fmt.Errorf("modulePath cannot be empty: %w", derrors.InvalidArgument)
+	}
+	if md := ds.downloads[modulePath]; md != nil {
+		cp := *md
+		cp.Weekly = slices.Clone(md.Weekly)
+		return &cp, nil
+	}
+	return nil, derrors.NotFound
 }

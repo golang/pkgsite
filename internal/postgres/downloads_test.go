@@ -7,10 +7,13 @@ package postgres
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"cloud.google.com/go/civil"
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/derrors"
 )
 
@@ -302,5 +305,231 @@ func TestUpsertModuleDownloads(t *testing.T) {
 	}
 	if err := testDB.UpsertModuleDownloads(ctx, dups); !errors.Is(err, derrors.InvalidArgument) {
 		t.Errorf("UpsertModuleDownloads(duplicate): got %v, want InvalidArgument", err)
+	}
+}
+
+func TestGetModuleDownloads(t *testing.T) {
+	t.Parallel()
+	testDB, release := acquire(t)
+	defer release()
+	ctx := t.Context()
+
+	day1 := civil.Date{Year: 2026, Month: 10, Day: 1}
+	day2 := civil.Date{Year: 2026, Month: 10, Day: 2}
+
+	if err := testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+		{ModulePath: "example.com/a", Date: day1, Downloads: 150},
+		{ModulePath: "example.com/a2", Date: day1, Downloads: 400},
+		{ModulePath: "example.com/b", Date: day1, Downloads: 50},
+		{ModulePath: "example.com/a", Date: day2, Downloads: 250},
+		{ModulePath: "example.com/b", Date: day2, Downloads: 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpsertModuleDownloadState(ctx, day1, 200, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpsertModuleDownloadState(ctx, day2, 200, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpdateModuleDownloads30d(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty modulePath returns derrors.InvalidArgument.
+	if _, err := testDB.GetModuleDownloads(ctx, ""); !errors.Is(err, derrors.InvalidArgument) {
+		t.Errorf("GetModuleDownloads(\"\") err = %v, want InvalidArgument", err)
+	}
+
+	// Nonexistent module returns derrors.NotFound.
+	if _, err := testDB.GetModuleDownloads(ctx, "example.com/nonexistent"); !errors.Is(err, derrors.NotFound) {
+		t.Errorf("GetModuleDownloads(nonexistent) err = %v, want NotFound", err)
+	}
+
+	// Verify example.com/a (150 + 250 = 400 downloads, tied for rank 1).
+	gotA, err := testDB.GetModuleDownloads(ctx, "example.com/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotA.Downloads30d != 400 || gotA.Rank != 1 {
+		t.Errorf("gotA = (%d, rank %d), want (400, rank 1)", gotA.Downloads30d, gotA.Rank)
+	}
+	if len(gotA.Weekly) != downloadHistoryWeeks {
+		t.Fatalf("len(gotA.Weekly) = %d, want %d", len(gotA.Weekly), downloadHistoryWeeks)
+	}
+	wantStart := day2.AddDays(-(downloadHistoryWeeks*7 - 1))
+	for i := range downloadHistoryWeeks {
+		wantWeekStart := wantStart.AddDays(i * 7).In(time.UTC)
+		if !gotA.Weekly[i].WeekStart.Equal(wantWeekStart) || gotA.Weekly[i].WeekStart.Location() != time.UTC {
+			t.Errorf("Weekly[%d].WeekStart = %v, want %v", i, gotA.Weekly[i].WeekStart, wantWeekStart)
+		}
+		wantDL := int64(0)
+		if i == downloadHistoryWeeks-1 {
+			wantDL = 400
+		}
+		if gotA.Weekly[i].Downloads != wantDL {
+			t.Errorf("Weekly[%d].Downloads = %d, want %d", i, gotA.Weekly[i].Downloads, wantDL)
+		}
+	}
+
+	// Verify example.com/a2 (400 downloads, tied with example.com/a for rank 1).
+	gotA2, err := testDB.GetModuleDownloads(ctx, "example.com/a2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotA2.Downloads30d != 400 || gotA2.Rank != 1 {
+		t.Errorf("gotA2 = (%d, rank %d), want (400, rank 1)", gotA2.Downloads30d, gotA2.Rank)
+	}
+
+	// Verify example.com/b (50 + 30 = 80 downloads, rank 3 after the 2-way tie for rank 1).
+	gotB, err := testDB.GetModuleDownloads(ctx, "example.com/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotB.Downloads30d != 80 || gotB.Rank != 3 {
+		t.Errorf("gotB = (%d, rank %d), want (80, rank 3)", gotB.Downloads30d, gotB.Rank)
+	}
+
+	// Advance 35 days so day1 and day2 fall outside the 30-day window.
+	day37 := day2.AddDays(35)
+	if err := testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+		{ModulePath: "example.com/b", Date: day37, Downloads: 15},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpsertModuleDownloadState(ctx, day37, 200, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpdateModuleDownloads30d(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	gotAAfter, err := testDB.GetModuleDownloads(ctx, "example.com/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAAfter.Downloads30d != 0 || gotAAfter.Rank != 0 {
+		t.Errorf("after 35 days, gotAAfter 30d = (%d, rank %d), want (0, 0)",
+			gotAAfter.Downloads30d, gotAAfter.Rank)
+	}
+	// Historical weekly downloads (5 weeks ago) should still be present in Weekly.
+	week5Ago := gotAAfter.Weekly[downloadHistoryWeeks-1-5]
+	if week5Ago.Downloads != 400 {
+		t.Errorf("week5Ago.Downloads = %d, want 400", week5Ago.Downloads)
+	}
+
+	gotBAfter, err := testDB.GetModuleDownloads(ctx, "example.com/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotBAfter.Downloads30d != 15 || gotBAfter.Rank != 1 {
+		t.Errorf("after 35 days, gotBAfter 30d = (%d, rank %d), want (15, rank 1)",
+			gotBAfter.Downloads30d, gotBAfter.Rank)
+	}
+}
+
+func TestGetModuleDownloadsNotFound(t *testing.T) {
+	t.Parallel()
+	testDB, release := acquire(t)
+	defer release()
+	ctx := t.Context()
+
+	checkNotFound := func(name, modulePath, wantSubstr string) {
+		t.Helper()
+		got, err := testDB.GetModuleDownloads(ctx, modulePath)
+		if !errors.Is(err, derrors.NotFound) {
+			t.Fatalf("%s: got (%+v, %v), want derrors.NotFound", name, got, err)
+		}
+		if !strings.Contains(err.Error(), wantSubstr) {
+			t.Errorf("%s: got error %q, want substring %q", name, err, wantSubstr)
+		}
+	}
+
+	// Path absent from paths table.
+	checkNotFound("missing path", "example.com/missing", "no row in paths table")
+
+	// Path exists, but module_download_states has no status-200 row.
+	latest := civil.Date{Year: 2026, Month: 10, Day: 2}
+	tooOld := latest.AddDays(-downloadHistoryWeeks * 7) // 2025-10-03, just before the 52-week window
+	if err := testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+		{ModulePath: "example.com/a", Date: latest, Downloads: 100},
+		{ModulePath: "example.com/zero", Date: latest, Downloads: 0},
+		{ModulePath: "example.com/old", Date: tooOld, Downloads: 50},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testDB.db.Exec(ctx, `INSERT INTO paths (path) VALUES ($1)`, "example.com/nodata"); err != nil {
+		t.Fatal(err)
+	}
+
+	checkNotFound("no state rows", "example.com/a", "no download date")
+
+	if err := testDB.UpsertModuleDownloadState(ctx, latest, 500, "failed"); err != nil {
+		t.Fatal(err)
+	}
+	checkNotFound("only failed state row", "example.com/a", "no download date")
+
+	// Record a successful download date and refresh the 30d view.
+	if err := testDB.UpsertModuleDownloadState(ctx, latest, 200, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpdateModuleDownloads30d(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Paths exist and a latest download date exists, but the module has neither rank nor weekly data.
+	checkNotFound("no download rows", "example.com/nodata", "no rank or weekly data")
+	checkNotFound("zero downloads", "example.com/zero", "no rank or weekly data")
+	checkNotFound("downloads older than 52 weeks", "example.com/old", "no rank or weekly data")
+}
+
+// TestGetModuleDownloadsBucketBoundaries verifies weekly bucket boundary placement
+// for GetModuleDownloads: a row just before startDate is excluded, startDate falls
+// on the first day of bucket 0, endDate-7 on the last day of the second-to-last
+// bucket, and endDate-6 and endDate on the first and last days of the final bucket.
+func TestGetModuleDownloadsBucketBoundaries(t *testing.T) {
+	t.Parallel()
+	testDB, release := acquire(t)
+	defer release()
+	ctx := t.Context()
+
+	endDate := civil.Date{Year: 2026, Month: 10, Day: 2}
+	startDate := endDate.AddDays(-(downloadHistoryWeeks*7 - 1))
+
+	if err := testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+		{ModulePath: "example.com/bounds", Date: startDate.AddDays(-1), Downloads: 999},
+		{ModulePath: "example.com/bounds", Date: startDate, Downloads: 11},
+		{ModulePath: "example.com/bounds", Date: endDate.AddDays(-7), Downloads: 22},
+		{ModulePath: "example.com/bounds", Date: endDate.AddDays(-6), Downloads: 33},
+		{ModulePath: "example.com/bounds", Date: endDate, Downloads: 44},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpsertModuleDownloadState(ctx, endDate, 200, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpdateModuleDownloads30d(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := testDB.GetModuleDownloads(ctx, "example.com/bounds")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWeekly := make([]internal.WeeklyDownloads, downloadHistoryWeeks)
+	for i := range downloadHistoryWeeks {
+		wantWeekly[i].WeekStart = startDate.AddDays(i * 7).In(time.UTC)
+	}
+	wantWeekly[0].Downloads = 11
+	wantWeekly[downloadHistoryWeeks-2].Downloads = 22
+	wantWeekly[downloadHistoryWeeks-1].Downloads = 33 + 44
+
+	want := &internal.ModuleDownloads{
+		Downloads30d: 22 + 33 + 44,
+		Rank:         1,
+		Weekly:       wantWeekly,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("GetModuleDownloads mismatch (-want +got):\n%s", diff)
 	}
 }

@@ -6,8 +6,14 @@ package fakedatasource
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/google/go-cmp/cmp"
+	"golang.org/x/pkgsite/internal"
+	"golang.org/x/pkgsite/internal/derrors"
 	"golang.org/x/pkgsite/internal/testing/sample"
 )
 
@@ -189,5 +195,52 @@ func TestGetImporterRank(t *testing.T) {
 	}
 	if got != 0 {
 		t.Errorf("GetImporterRank(uncomputed) = %d, want 0", got)
+	}
+}
+
+func TestGetModuleDownloads(t *testing.T) {
+	ctx := t.Context()
+	fds := New()
+
+	if _, err := fds.GetModuleDownloads(ctx, ""); !errors.Is(err, derrors.InvalidArgument) {
+		t.Errorf("GetModuleDownloads(\"\") err = %v, want InvalidArgument", err)
+	}
+	if _, err := fds.GetModuleDownloads(ctx, "example.com/missing"); !errors.Is(err, derrors.NotFound) {
+		t.Errorf("GetModuleDownloads(missing) err = %v, want NotFound", err)
+	}
+
+	fds.SetModuleDownloads("example.com/nil", nil)
+	if _, err := fds.GetModuleDownloads(ctx, "example.com/nil"); !errors.Is(err, derrors.NotFound) {
+		t.Errorf("GetModuleDownloads(nil) err = %v, want NotFound", err)
+	}
+
+	want := &internal.ModuleDownloads{
+		Downloads30d: 400,
+		Rank:         1,
+		Weekly: []internal.WeeklyDownloads{
+			{WeekStart: time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), Downloads: 400},
+		},
+	}
+	want2 := *want
+	want2.Weekly = slices.Clone(want2.Weekly)
+
+	fds.SetModuleDownloads("example.com/a", want)
+	got, err := fds.GetModuleDownloads(ctx, "example.com/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("GetModuleDownloads mismatch (-want +got):\n%s", diff)
+	}
+
+	// Mutating the returned value must not affect stored state.
+	got.Downloads30d = 0
+	got.Weekly[0].Downloads = 0
+	got2, err := fds.GetModuleDownloads(ctx, "example.com/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diff := cmp.Diff(&want2, got2); diff != "" {
+		t.Errorf("stored data mutated (-want +got):\n%s", diff)
 	}
 }
