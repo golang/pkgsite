@@ -364,6 +364,39 @@ func TestAPIChanges(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("mismatch (-want, +got):\n%s", diff)
 	}
+
+	t.Run("package exempt", func(t *testing.T) {
+		fset := token.NewFileSet()
+		mustAPI := func(src, version string) *API {
+			t.Helper()
+			f, err := parser.ParseFile(fset, "p.go", src, parser.ParseComments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			api, err := NewAPI("p", version, []*ast.File{f})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return api
+		}
+		oldAPI := mustAPI("// Package p is experimental.\npackage p\nvar X int\nvar Y int\n", "v1.0.0")
+		newAPI := mustAPI("package p\nvar X string\nvar Y string\n", "v1.1.0")
+		got := maps.Collect(oldAPI.Changes(newAPI))
+		want := map[string]ChangeKind{"": ChangeExempt}
+		if !maps.Equal(got, want) {
+			t.Errorf("got %v, want %v", got, want)
+		}
+
+		// Identical API and compatible-only additions should yield no changes,
+		// even though the package is exempt.
+		if got := maps.Collect(oldAPI.Changes(oldAPI)); len(got) != 0 {
+			t.Errorf("identical API: got %v, want empty", got)
+		}
+		compatAPI := mustAPI("package p\nvar X int\nvar Y int\nvar Z bool\n", "v1.0.1")
+		if got := maps.Collect(oldAPI.Changes(compatAPI)); len(got) != 0 {
+			t.Errorf("compatible addition: got %v, want empty", got)
+		}
+	})
 }
 
 func parseCombinedTxtar(t *testing.T, filename string) (oldFiles, newFiles []*ast.File, want []string) {
@@ -401,6 +434,10 @@ func parseCombinedTxtar(t *testing.T, filename string) (oldFiles, newFiles []*as
 					for _, sym := range fields[1:] {
 						want = append(want, fmt.Sprintf("%s: %v", sym, ChangeCallCompatible))
 					}
+				case "//exempt":
+					for _, sym := range fields[1:] {
+						want = append(want, fmt.Sprintf("%s: %v", sym, ChangeExempt))
+					}
 				default:
 					t.Fatalf("unrecognized directive: %q", line)
 				}
@@ -417,11 +454,11 @@ func parseCombinedTxtar(t *testing.T, filename string) (oldFiles, newFiles []*as
 				newLines = append(newLines, line)
 			}
 		}
-		oldFile, err := parser.ParseFile(fset, f.Name, strings.Join(oldLines, "\n"), 0)
+		oldFile, err := parser.ParseFile(fset, f.Name, strings.Join(oldLines, "\n"), parser.ParseComments)
 		if err != nil {
 			t.Fatalf("parser.ParseFile(%q) (old): %v", f.Name, err)
 		}
-		newFile, err := parser.ParseFile(fset, f.Name, strings.Join(newLines, "\n"), 0)
+		newFile, err := parser.ParseFile(fset, f.Name, strings.Join(newLines, "\n"), parser.ParseComments)
 		if err != nil {
 			t.Fatalf("parser.ParseFile(%q) (new): %v", f.Name, err)
 		}

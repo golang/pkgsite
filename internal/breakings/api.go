@@ -385,19 +385,36 @@ func newValueSpecType(tok token.Token, typ, value ast.Expr, bctx buildCtx) synta
 	return &unknownType{text: "?"}
 }
 
-// Changes returns an iterator over the breaking and call-compatible changes between
-// two APIs (which should be two versions of the same package). The first value of
-// each item is the name of the top-level exported symbol, or the dotted name of
-// one of its fields or methods.
+// Changes returns an iterator over the breaking, call-compatible, and exempt
+// changes between two APIs (which should be two versions of the same package).
+// The first value of each item is the name of the top-level exported symbol,
+// or the dotted name of one of its fields or methods. If the entire package
+// is exempt and there is at least one change, a single ("", ChangeExempt)
+// item is yielded instead of the individual changes.
+//
+// Exemption status is taken from the old API only: the compatibility promise
+// that matters is the one users saw in the version they depend on. A symbol
+// first marked exempt in the new version is still reported as breaking, and
+// one whose exemption was removed in the new version is still exempt.
 func (old *API) Changes(newa *API) iter.Seq2[string, ChangeKind] {
 	return func(yield func(string, ChangeKind) bool) {
 		env := &changeEnv{old: old, new: newa}
+		pkgExempt := old.PackageExemptReason() != ""
 		seen := map[string]bool{}
 		for name, kind := range old.symbols.changes(newa.symbols, env) {
+			// There is at least one change. If the old package is exempt,
+			// report that and stop.
+			if pkgExempt {
+				yield("", ChangeExempt)
+				return
+			}
 			if seen[name] {
 				continue
 			}
 			seen[name] = true
+			if old.SymbolExemptReason(name) != "" || old.addedMethodExemptReason(name) != "" {
+				kind = ChangeExempt
+			}
 			if !yield(name, kind) {
 				return
 			}

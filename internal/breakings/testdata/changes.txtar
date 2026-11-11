@@ -10,6 +10,7 @@ Comments with no blank before the first word are significant:
 //both				following lines are in both APIs
 //breaking SYM ...	there should be a breaking change associated with each SYM
 //cc SYM ...		there should be a call-compatible change associated with each SYM
+//exempt SYM ...	there should be an exempt change associated with each SYM
 
 -- p.go --
 //both
@@ -337,3 +338,59 @@ type BuiltinStruct struct {
 	A interface{}
 }
 // OK: byte=uint8, rune=int32, any=interface{}
+
+//// exemptions
+//old
+// ExemptFunc is an implementation detail.
+func ExemptFunc(int) {}
+// ExemptCCFunc is unstable.
+func ExemptCCFunc(int) {}
+var XXX_ProtoVar int
+type ExemptMembers struct {
+	// Field is experimental.
+	Field int
+	XXX_unrecognized []byte
+}
+// Method is unstable.
+func (ExemptMembers) Method(int) {}
+func (ExemptMembers) XXX_Method(int) {}
+type ExemptIface interface {
+	// IM is experimental.
+	IM(int)
+	XXX_IM(int)
+}
+//new
+func ExemptFunc(string) {}
+func ExemptCCFunc(int, ...string) {}
+var XXX_ProtoVar string
+type ExemptMembers struct {
+	Field string
+	XXX_unrecognized string
+}
+func (ExemptMembers) Method(string) {}
+func (ExemptMembers) XXX_Method(string) {}
+type ExemptIface interface {
+	IM(string)
+	XXX_IM(string)
+}
+//exempt ExemptFunc ExemptCCFunc XXX_ProtoVar
+//exempt ExemptMembers.Field ExemptMembers.XXX_unrecognized
+//exempt ExemptMembers.Method ExemptMembers.XXX_Method
+//exempt ExemptIface.IM ExemptIface.XXX_IM
+
+//old
+// Grower is an interface. Methods may be added to this interface.
+type Grower interface {
+	Keep()
+	Gone()
+	Changed(int)
+}
+//new
+type Grower interface {
+	Keep()
+	Changed(string)
+	Added()
+}
+//exempt Grower.Added
+//breaking Grower.Gone Grower.Changed
+

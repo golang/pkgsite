@@ -24,6 +24,7 @@ const (
 	ChangeOther          ChangeKind = iota // no change or compatible change
 	ChangeCallCompatible                   // technically a breaking change, but calls will compile
 	ChangeBreaking
+	ChangeExempt // exempt from compatibility guarantees
 )
 
 func (c ChangeKind) String() string {
@@ -34,6 +35,8 @@ func (c ChangeKind) String() string {
 		return "call-compatible"
 	case ChangeBreaking:
 		return "breaking"
+	case ChangeExempt:
+		return "exempt"
 	default:
 		return fmt.Sprintf("ChangeKind(%d)", c)
 	}
