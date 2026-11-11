@@ -5,6 +5,7 @@
 package frontend
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,11 +19,15 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/safehtml/template"
 	"golang.org/x/pkgsite/internal"
+	"golang.org/x/pkgsite/internal/frontend/templates"
 	"golang.org/x/pkgsite/internal/godoc"
 	"golang.org/x/pkgsite/internal/licenses"
+	"golang.org/x/pkgsite/internal/stdlib"
 	"golang.org/x/pkgsite/internal/testing/fakedatasource"
 	"golang.org/x/pkgsite/internal/testing/sample"
+	"golang.org/x/pkgsite/static"
 	"golang.org/x/tools/txtar"
 )
 
@@ -37,10 +42,12 @@ func TestFetchEvalsDetails(t *testing.T) {
 
 	tests := []struct {
 		name              string
+		modulePath        string
 		version           string
 		isRedistributable bool
 		licenses          []*licenses.License
 		docFiles          map[string]string
+		downloads         *internal.ModuleDownloads
 		want              []eval
 	}{
 		{
@@ -73,6 +80,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Type:  breakingReleasesEval,
 					Score: 0,
 					Value: "too few versions",
+				},
+				{
+					Type:  downloadRankEval,
+					Score: 0,
+					Value: "unknown",
 				},
 			},
 		},
@@ -107,6 +119,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Score: 0,
 					Value: "too few versions",
 				},
+				{
+					Type:  downloadRankEval,
+					Score: 0,
+					Value: "unknown",
+				},
 			},
 		},
 		{
@@ -140,6 +157,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Score: 0,
 					Value: "too few versions",
 				},
+				{
+					Type:  downloadRankEval,
+					Score: 0,
+					Value: "unknown",
+				},
 			},
 		},
 		{
@@ -172,6 +194,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Type:  breakingReleasesEval,
 					Score: 0,
 					Value: "too few versions",
+				},
+				{
+					Type:  downloadRankEval,
+					Score: 0,
+					Value: "unknown",
 				},
 			},
 		},
@@ -211,10 +238,15 @@ func Bar() {}
 					Score: 0,
 					Value: "too few versions",
 				},
+				{
+					Type:  downloadRankEval,
+					Score: 0,
+					Value: "unknown",
+				},
 			},
 		},
 		{
-			name:              "redistributable license, stable version, documentation",
+			name:              "redistributable license, stable version, documentation, downloads",
 			version:           "v1.2.3",
 			isRedistributable: true,
 			licenses:          []*licenses.License{mitLicense},
@@ -227,6 +259,14 @@ func Bar() {}
 
 func Baz() {}
 `,
+			},
+			downloads: &internal.ModuleDownloads{
+				Downloads30d: 12345,
+				Rank:         15,
+				Weekly: []internal.WeeklyDownloads{
+					{WeekStart: time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), Downloads: 3000},
+					{WeekStart: time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC), Downloads: 4500},
+				},
 			},
 			want: []eval{
 				{
@@ -254,6 +294,50 @@ func Baz() {}
 					Score: 0,
 					Value: "too few versions",
 				},
+				{
+					Type:  downloadRankEval,
+					Score: 5,
+					Value: "15",
+				},
+			},
+		},
+		{
+			name:              "standard library package",
+			modulePath:        stdlib.ModulePath,
+			version:           "v1.22.0",
+			isRedistributable: true,
+			licenses:          []*licenses.License{mitLicense},
+			want: []eval{
+				{
+					Type:  licenseEval,
+					Score: 2,
+					Value: "redistributable license",
+				},
+				{
+					Type:  moduleVersionEval,
+					Score: 2,
+					Value: "tagged, stable",
+				},
+				{
+					Type:  docCoverageEval,
+					Score: 1,
+					Value: "10%",
+				},
+				{
+					Type:  importerRankEval,
+					Score: 0,
+					Value: "no importers",
+				},
+				{
+					Type:  breakingReleasesEval,
+					Score: 0,
+					Value: "too few versions",
+				},
+				{
+					Type:  downloadRankEval,
+					Score: 0,
+					Value: "N/A",
+				},
 			},
 		},
 	}
@@ -261,7 +345,11 @@ func Baz() {}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fds := fakedatasource.New()
-			mod := sample.Module(sample.ModulePath, tt.version, sample.Suffix)
+			modPath := tt.modulePath
+			if modPath == "" {
+				modPath = sample.ModulePath
+			}
+			mod := sample.Module(modPath, tt.version, sample.Suffix)
 			mod.IsRedistributable = tt.isRedistributable
 			mod.Licenses = tt.licenses
 			for _, u := range mod.Units {
@@ -284,9 +372,16 @@ func Baz() {}
 				}
 			}
 			fds.MustInsertModule(t, mod)
+			if tt.downloads != nil {
+				fds.SetModuleDownloads(modPath, tt.downloads)
+			}
 
+			unitPath := modPath + "/" + sample.Suffix
+			if modPath == stdlib.ModulePath {
+				unitPath = sample.Suffix
+			}
 			um := &internal.UnitMeta{
-				Path:       sample.ModulePath + "/" + sample.Suffix,
+				Path:       unitPath,
 				Name:       sample.Suffix,
 				ModuleInfo: mod.ModuleInfo,
 			}
@@ -297,6 +392,229 @@ func Baz() {}
 			}
 			if diff := cmp.Diff(tt.want, got.Evals, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
 				t.Errorf("fetchEvalsDetails() mismatch (-want +got):\n%s", diff)
+			}
+			if tt.downloads != nil {
+				if got.Downloads30d != tt.downloads.Downloads30d {
+					t.Errorf("got.Downloads30d = %d, want %d", got.Downloads30d, tt.downloads.Downloads30d)
+				}
+				if got.DownloadsChart == nil || got.DownloadsChart.SVG.String() == "" {
+					t.Errorf("expected non-empty DownloadsChart when WeeklyDownloads are present")
+				}
+			} else if got.DownloadsChart != nil {
+				t.Errorf("got.DownloadsChart = %+v, want nil", got.DownloadsChart)
+			}
+		})
+	}
+}
+
+func TestMakeDownloadsChart(t *testing.T) {
+	if got := makeDownloadsChart(nil); got != nil {
+		t.Errorf("makeDownloadsChart(nil) = %+v, want nil", got)
+	}
+
+	d1 := time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC)
+	d2 := time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC)
+	d3 := time.Date(2026, 10, 26, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name      string
+		weekly    []internal.WeeklyDownloads
+		wantLine  string
+		wantArea  string
+		wantAria  string
+		wantMax   string
+		wantStart string
+		wantEnd   string
+	}{
+		{
+			name: "single week",
+			weekly: []internal.WeeklyDownloads{
+				{WeekStart: d1, Downloads: 1200},
+			},
+			wantLine:  "160.0,6.0",
+			wantArea:  "160.0,6.0 160.0,74.0 160.0,74.0",
+			wantAria:  "Weekly downloads over the past week, peak 1,200",
+			wantMax:   "1,200",
+			wantStart: "Oct 12, 2026",
+		},
+		{
+			name: "three weeks",
+			weekly: []internal.WeeklyDownloads{
+				{WeekStart: d1, Downloads: 0},
+				{WeekStart: d2, Downloads: 2000},
+				{WeekStart: d3, Downloads: 4000},
+			},
+			wantLine:  "4.0,74.0 160.0,40.0 316.0,6.0",
+			wantArea:  "4.0,74.0 160.0,40.0 316.0,6.0 316.0,74.0 4.0,74.0",
+			wantAria:  "Weekly downloads over the past 3 weeks, peak 4,000",
+			wantMax:   "4,000",
+			wantStart: "Oct 12, 2026",
+			wantEnd:   "Oct 26, 2026",
+		},
+		{
+			name: "all zero and negative without dates",
+			weekly: []internal.WeeklyDownloads{
+				{Downloads: -5},
+				{Downloads: 0},
+			},
+			wantLine: "4.0,74.0 316.0,74.0",
+			wantArea: "4.0,74.0 316.0,74.0 316.0,74.0 4.0,74.0",
+			wantAria: "Weekly downloads over the past 2 weeks, peak 0",
+			wantMax:  "0",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := makeDownloadsChart(tc.weekly)
+			if got == nil {
+				t.Fatal("got nil, want non-nil downloadsChart")
+			}
+			if got.AriaLabel != tc.wantAria {
+				t.Errorf("AriaLabel = %q, want %q", got.AriaLabel, tc.wantAria)
+			}
+			if got.MaxLabel != tc.wantMax {
+				t.Errorf("MaxLabel = %q, want %q", got.MaxLabel, tc.wantMax)
+			}
+			if got.StartDate != tc.wantStart {
+				t.Errorf("StartDate = %q, want %q", got.StartDate, tc.wantStart)
+			}
+			if got.EndDate != tc.wantEnd {
+				t.Errorf("EndDate = %q, want %q", got.EndDate, tc.wantEnd)
+			}
+			svg := got.SVG.String()
+			wantAreaAttr := `points="` + tc.wantArea + `"`
+			if !strings.Contains(svg, wantAreaAttr) {
+				t.Errorf("SVG missing area %s:\n%s", wantAreaAttr, svg)
+			}
+			wantLineAttr := `points="` + tc.wantLine + `"`
+			if !strings.Contains(svg, wantLineAttr) {
+				t.Errorf("SVG missing line %s:\n%s", wantLineAttr, svg)
+			}
+		})
+	}
+}
+
+func TestRenderEvalsTemplate(t *testing.T) {
+	tmpls, err := templates.ParsePageTemplates(template.TrustedFSFromEmbed(static.FS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := tmpls["unit/evals"]
+
+	chart := makeDownloadsChart([]internal.WeeklyDownloads{
+		{WeekStart: time.Date(2026, 10, 12, 0, 0, 0, 0, time.UTC), Downloads: 3000},
+		{WeekStart: time.Date(2026, 10, 19, 0, 0, 0, 0, time.UTC), Downloads: 4500},
+	})
+	var buf bytes.Buffer
+	if err := tmpl.ExecuteTemplate(&buf, "evals", &evalsDetails{
+		DownloadsChart: chart,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		"Weekly downloads",
+		`viewBox="0 0 320 80"`,
+		`aria-label="Weekly downloads over the past 2 weeks, peak 4,500"`,
+		`points="4.0,28.7 316.0,6.0 316.0,74.0 4.0,74.0"`,
+		`points="4.0,28.7 316.0,6.0"`,
+		"<span>4,500</span>",
+		"<span>0</span>",
+		"<span>Oct 12, 2026</span>",
+		"<span>Oct 19, 2026</span>",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("rendered HTML missing %q:\n%s", want, html)
+		}
+	}
+	if strings.Contains(html, "ZgotmplZ") {
+		t.Errorf("rendered HTML contains ZgotmplZ:\n%s", html)
+	}
+}
+
+func TestEvalDownloadRank(t *testing.T) {
+	testCases := []struct {
+		name string
+		md   *internal.ModuleDownloads
+		want eval
+	}{
+		{
+			name: "nil downloads",
+			md:   nil,
+			want: eval{Type: downloadRankEval, Score: 0, Value: "unknown"},
+		},
+		{
+			name: "zero downloads",
+			md:   &internal.ModuleDownloads{Downloads30d: 0},
+			want: eval{Type: downloadRankEval, Score: 0, Value: "unknown"},
+		},
+		{
+			name: "unknown rank",
+			md:   &internal.ModuleDownloads{Downloads30d: 100, Rank: 0},
+			want: eval{Type: downloadRankEval, Score: 0, Value: "unknown"},
+		},
+		{
+			name: "negative rank",
+			md:   &internal.ModuleDownloads{Downloads30d: 100, Rank: -1},
+			want: eval{Type: downloadRankEval, Score: 0, Value: "unknown"},
+		},
+		{
+			name: "rank 1",
+			md:   &internal.ModuleDownloads{Downloads30d: 50000, Rank: 1},
+			want: eval{Type: downloadRankEval, Score: 5, Value: "1"},
+		},
+		{
+			name: "rank 100",
+			md:   &internal.ModuleDownloads{Downloads30d: 10000, Rank: 100},
+			want: eval{Type: downloadRankEval, Score: 5, Value: "100"},
+		},
+		{
+			name: "rank 101",
+			md:   &internal.ModuleDownloads{Downloads30d: 9000, Rank: 101},
+			want: eval{Type: downloadRankEval, Score: 4, Value: "101"},
+		},
+		{
+			name: "rank 1000",
+			md:   &internal.ModuleDownloads{Downloads30d: 5000, Rank: 1000},
+			want: eval{Type: downloadRankEval, Score: 4, Value: "1,000"},
+		},
+		{
+			name: "rank 1001",
+			md:   &internal.ModuleDownloads{Downloads30d: 4000, Rank: 1001},
+			want: eval{Type: downloadRankEval, Score: 3, Value: "1,001"},
+		},
+		{
+			name: "rank 10000",
+			md:   &internal.ModuleDownloads{Downloads30d: 1000, Rank: 10000},
+			want: eval{Type: downloadRankEval, Score: 3, Value: "10,000"},
+		},
+		{
+			name: "rank 10001",
+			md:   &internal.ModuleDownloads{Downloads30d: 900, Rank: 10001},
+			want: eval{Type: downloadRankEval, Score: 2, Value: "10,001"},
+		},
+		{
+			name: "rank 100000",
+			md:   &internal.ModuleDownloads{Downloads30d: 100, Rank: 100000},
+			want: eval{Type: downloadRankEval, Score: 2, Value: "100,000"},
+		},
+		{
+			name: "rank 100001",
+			md:   &internal.ModuleDownloads{Downloads30d: 50, Rank: 100001},
+			want: eval{Type: downloadRankEval, Score: 1, Value: "100,001"},
+		},
+		{
+			name: "rank 250000",
+			md:   &internal.ModuleDownloads{Downloads30d: 5, Rank: 250000},
+			want: eval{Type: downloadRankEval, Score: 1, Value: "250,000"},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := evalDownloadRank(tc.md)
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
+				t.Errorf("evalDownloadRank(%+v) mismatch (-want +got):\n%s", tc.md, diff)
 			}
 		})
 	}
@@ -577,7 +895,7 @@ var XXX_Proto string
 		if err != nil {
 			t.Fatal(err)
 		}
-		gotEval := details.Evals[len(details.Evals)-1]
+		gotEval := findEval(t, details.Evals, breakingReleasesEval)
 		wantEval := eval{Type: breakingReleasesEval, Score: 1, Value: "2 of 2"}
 		if diff := cmp.Diff(wantEval, gotEval, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
 			t.Errorf("breaking eval mismatch (-want +got):\n%s", diff)
@@ -659,7 +977,7 @@ var XXX_Proto string
 		if err != nil {
 			t.Fatal(err)
 		}
-		gotEval := details.Evals[len(details.Evals)-1]
+		gotEval := findEval(t, details.Evals, breakingReleasesEval)
 		wantEval := eval{Type: breakingReleasesEval, Score: 0, Value: "unavailable"}
 		if diff := cmp.Diff(wantEval, gotEval, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
 			t.Errorf("breaking eval mismatch (-want +got):\n%s", diff)
@@ -1361,4 +1679,15 @@ func parseTestPackage(t *testing.T, files map[string]string) *godoc.Package {
 		t.Fatalf("godoc.DecodePackage: %v", err)
 	}
 	return decodedPkg
+}
+
+func findEval(t *testing.T, evals []eval, typ *evalType) eval {
+	t.Helper()
+	for _, e := range evals {
+		if e.Type == typ {
+			return e
+		}
+	}
+	t.Fatalf("eval %q not found in %+v", typ.Label, evals)
+	return eval{}
 }

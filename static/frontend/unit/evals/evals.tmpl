@@ -48,6 +48,24 @@
         {{end}}
       </tbody>
     </table>
+    {{with .DownloadsChart}}
+      <div class="Evals-downloads">
+        <h2 class="go-textTitle">Weekly downloads</h2>
+        <div class="Evals-downloadsChart" role="img" aria-label="{{.AriaLabel}}">
+          <div class="DownloadsChart-yAxis" aria-hidden="true">
+            <span>{{.MaxLabel}}</span>
+            <span>0</span>
+          </div>
+          {{.SVG}}
+          {{if or .StartDate .EndDate}}
+            <div class="DownloadsChart-xAxis" aria-hidden="true">
+              <span>{{.StartDate}}</span>
+              {{if .EndDate}}<span>{{.EndDate}}</span>{{end}}
+            </div>
+          {{end}}
+        </div>
+      </div>
+    {{end}}
   </div>
 {{end}}
 

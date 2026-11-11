@@ -46,6 +46,7 @@ type WeeklyDownloads struct {
 type ModuleDownloads struct {
 	// Downloads30d is the total downloads in the last 30 days.
 	// This is calculated periodically and may lag Weekly.
+	// TODO(jba): display this somewhere.
 	Downloads30d int64
 	// Rank is the 1-based rank of the module by 30-day downloads (0 if unranked).
 	// This is also calculated periodically and may lag Weekly.

@@ -21,13 +21,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/safehtml"
+	"github.com/google/safehtml/uncheckedconversions"
 	"golang.org/x/mod/semver"
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/breakings"
 	"golang.org/x/pkgsite/internal/derrors"
+	"golang.org/x/pkgsite/internal/fetchdatasource"
+	"golang.org/x/pkgsite/internal/frontend/serrors"
 	"golang.org/x/pkgsite/internal/godoc"
 	"golang.org/x/pkgsite/internal/godoc/dochtml"
 	"golang.org/x/pkgsite/internal/log"
+	"golang.org/x/pkgsite/internal/stdlib"
 	"golang.org/x/pkgsite/internal/version"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -97,6 +102,18 @@ Ignores call-compatible changes, documented exemptions, major-version jumps (e.g
 5: no release breaks`,
 		MaxScore: 5,
 	}
+
+	downloadRankEval = &evalType{
+		Label: "Download rank",
+		Description: `Rank of this module by downloads in the last 30 days.
+0: unknown download rank, or standard library
+1: rank > 100,000
+2: top 100,000
+3: top 10,000
+4: top 1,000
+5: top 100`,
+		MaxScore: 5,
+	}
 )
 
 type eval struct {
@@ -106,10 +123,27 @@ type eval struct {
 }
 
 type evalsDetails struct {
-	Evals []eval
+	Evals           []eval
+	Downloads30d    int64
+	WeeklyDownloads []internal.WeeklyDownloads
+	DownloadsChart  *downloadsChart
+}
+
+// downloadsChart holds the rendered SVG sparkline and sparse axis labels
+// for the weekly downloads chart.
+type downloadsChart struct {
+	SVG       safehtml.HTML
+	AriaLabel string
+	MaxLabel  string
+	StartDate string
+	EndDate   string
 }
 
 func fetchEvalsDetails(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) (*evalsDetails, error) {
+	if _, ok := ds.(*fetchdatasource.FetchDataSource); ok {
+		// FetchDataSource does not support the evals page.
+		return nil, serrors.DatasourceNotSupportedError()
+	}
 	u, err := ds.GetUnit(ctx, um, internal.WithLicenses|internal.WithDocsSource, internal.BuildContext{})
 	if err != nil {
 		return nil, err
@@ -172,9 +206,128 @@ func fetchEvalsDetails(ctx context.Context, ds internal.DataSource, um *internal
 		brkEval = evalBreakingReleases(brk)
 	}
 
-	return &evalsDetails{
-		Evals: []eval{licEval, modEval, docEval, impEval, brkEval},
-	}, nil
+	var (
+		dlEval eval
+		md     *internal.ModuleDownloads
+	)
+	if um.ModulePath == stdlib.ModulePath {
+		dlEval = eval{Type: downloadRankEval, Value: "N/A"}
+	} else {
+		if db, ok := ds.(internal.PostgresDB); ok {
+			md, err = db.GetModuleDownloads(ctx, um.ModulePath)
+			if err != nil && !errors.Is(err, derrors.NotFound) {
+				return nil, err
+			}
+		}
+		dlEval = evalDownloadRank(md)
+	}
+
+	details := &evalsDetails{
+		Evals: []eval{licEval, modEval, docEval, impEval, brkEval, dlEval},
+	}
+	if md != nil {
+		details.Downloads30d = md.Downloads30d
+		details.WeeklyDownloads = md.Weekly
+		details.DownloadsChart = makeDownloadsChart(md.Weekly)
+	}
+	return details, nil
+}
+
+// evalDownloadRank converts 30-day module download statistics into a rank evaluation.
+func evalDownloadRank(md *internal.ModuleDownloads) eval {
+	e := eval{Type: downloadRankEval}
+	if md == nil || md.Downloads30d <= 0 || md.Rank <= 0 {
+		e.Value = "unknown"
+		return e
+	}
+	e.Score = rankScore(md.Rank)
+	e.Value = message.NewPrinter(language.English).Sprint(md.Rank)
+	return e
+}
+
+// makeDownloadsChart computes SVG polyline/polygon coordinates and sparse axis
+// labels for a weekly downloads sparkline chart, similar to pub.dev's weekly
+// downloads chart. It returns nil if weekly is empty.
+func makeDownloadsChart(weekly []internal.WeeklyDownloads) *downloadsChart {
+	if len(weekly) == 0 {
+		return nil
+	}
+	const (
+		width     = 320
+		height    = 80
+		padX      = 4.0
+		padTop    = 6.0
+		padBottom = 6.0
+		plotW     = float64(width) - 2*padX
+		plotH     = float64(height) - padTop - padBottom
+	)
+
+	var maxDL int64
+	for _, w := range weekly {
+		maxDL = max(maxDL, w.Downloads)
+	}
+	scaleMax := max(maxDL, 1)
+
+	pts := make([]string, len(weekly))
+	for i, w := range weekly {
+		var x float64
+		if len(weekly) == 1 {
+			x = padX + plotW/2
+		} else {
+			x = padX + float64(i)*plotW/float64(len(weekly)-1)
+		}
+		dl := max(0, w.Downloads)
+		y := padTop + plotH - (float64(dl)/float64(scaleMax))*plotH
+		pts[i] = fmt.Sprintf("%.1f,%.1f", x, y)
+	}
+
+	firstX := padX
+	lastX := padX + plotW
+	if len(weekly) == 1 {
+		firstX = padX + plotW/2
+		lastX = firstX
+	}
+	baseY := padTop + plotH
+	linePoints := strings.Join(pts, " ")
+	areaPoints := fmt.Sprintf("%s %.1f,%.1f %.1f,%.1f", linePoints, lastX, baseY, firstX, baseY)
+
+	maxLabel := message.NewPrinter(language.English).Sprint(maxDL)
+	var ariaLabel string
+	if len(weekly) == 1 {
+		ariaLabel = fmt.Sprintf("Weekly downloads over the past week, peak %s", maxLabel)
+	} else {
+		ariaLabel = fmt.Sprintf("Weekly downloads over the past %d weeks, peak %s", len(weekly), maxLabel)
+	}
+
+	const dateFormat = "Jan 2, 2006"
+	var startDate, endDate string
+	if first := weekly[0].WeekStart; !first.IsZero() {
+		startDate = first.Format(dateFormat)
+	}
+	if len(weekly) > 1 {
+		if last := weekly[len(weekly)-1].WeekStart; !last.IsZero() {
+			endDate = last.Format(dateFormat)
+		}
+	}
+
+	svg := fmt.Sprintf(
+		`<svg class="DownloadsChart-svg" viewBox="0 0 %d %d" width="%d" height="%d" aria-hidden="true">`+
+			`<polygon class="DownloadsChart-area" points="%s"></polygon>`+
+			`<polyline class="DownloadsChart-line" points="%s"></polyline>`+
+			`</svg>`,
+		width, height, width, height, areaPoints, linePoints,
+	)
+
+	return &downloadsChart{
+		// Safe: safehtml/template rejects actions inside SVG element attributes,
+		// and svg interpolates only integer/float literals derived from constants
+		// and finite download counts.
+		SVG:       uncheckedconversions.HTMLFromStringKnownToSatisfyTypeContract(svg),
+		AriaLabel: ariaLabel,
+		MaxLabel:  maxLabel,
+		StartDate: startDate,
+		EndDate:   endDate,
+	}
 }
 
 // computeImporterRank returns the number of modules that import the package
@@ -216,19 +369,26 @@ func evalImporterRank(numModules, rank int) eval {
 	case numModules < 0 || rank <= 0:
 		e.Value = "unknown"
 		return e
-	case rank <= 100:
-		e.Score = 5
-	case rank <= 1_000:
-		e.Score = 4
-	case rank <= 10_000:
-		e.Score = 3
-	case rank <= 100_000:
-		e.Score = 2
-	default:
-		e.Score = 1
 	}
+	e.Score = rankScore(rank)
 	e.Value = message.NewPrinter(language.English).Sprint(rank)
 	return e
+}
+
+// rankScore maps a positive 1-based rank to a score in [1, 5] using powers of 10.
+func rankScore(rank int) int {
+	switch {
+	case rank <= 100:
+		return 5
+	case rank <= 1_000:
+		return 4
+	case rank <= 10_000:
+		return 3
+	case rank <= 100_000:
+		return 2
+	default:
+		return 1
+	}
 }
 
 // maxBreakableVersions is the number of versions considered by
