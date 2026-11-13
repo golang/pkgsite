@@ -185,7 +185,7 @@ func valueToItem(v *doc.Value) *item {
 	return &item{
 		Doc:          v.Doc,
 		Decl:         v.Decl,
-		IsDeprecated: valueIsDeprecated(v),
+		IsDeprecated: IsDeprecated(v.Doc),
 	}
 }
 
@@ -208,7 +208,7 @@ func funcsToItems(fs []*doc.Func, hclass, typeName string, exmap map[string][]*e
 			Name:         f.Name,
 			FullName:     fullName,
 			HeaderStart:  headerStart,
-			IsDeprecated: funcIsDeprecated(f),
+			IsDeprecated: IsDeprecated(f.Doc),
 			Examples:     exmap[fullName],
 			Kind:         kind,
 			HeaderClass:  hclass,
@@ -225,7 +225,7 @@ func typeToItem(t *doc.Type, exmap map[string][]*example) *item {
 		Doc:          t.Doc,
 		Decl:         t.Decl,
 		HeaderStart:  "type",
-		IsDeprecated: typeIsDeprecated(t),
+		IsDeprecated: IsDeprecated(t.Doc),
 		Kind:         "type",
 		HeaderClass:  "Documentation-typeHeader",
 		Examples:     exmap[t.Name],
