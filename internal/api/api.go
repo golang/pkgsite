@@ -736,16 +736,18 @@ func ServeVulnerabilities(vc *vuln.Client) func(w http.ResponseWriter, r *http.R
 			pkgPath = path
 		}
 
-		// Use VulnsForPackage from internal/vuln to get vulnerabilities.
-		// If pkgPath is non-empty, it filters vulnerabilities to only that package.
-		// TODO: Populate more fields from the osv.Entry?
-		vulns := vuln.VulnsForPackage(r.Context(), um.ModulePath, um.Version, pkgPath, vc)
+		entries, err := vuln.EntriesForPackage(r.Context(), um.ModulePath, um.Version, pkgPath, vc)
+		if err != nil {
+			return err
+		}
 
 		var items []Vulnerability
-		for _, v := range vulns {
+		for _, e := range entries {
 			items = append(items, Vulnerability{
-				ID:      v.ID,
-				Details: v.Details,
+				ID:           e.ID,
+				Summary:      e.Summary,
+				Details:      e.Details,
+				FixedVersion: vuln.FixedVersion(e, um.ModulePath, um.Version, pkgPath),
 			})
 		}
 

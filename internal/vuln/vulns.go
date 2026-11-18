@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"go/token"
+	"slices"
 	"strings"
 
 	"golang.org/x/pkgsite/internal/osv"
@@ -28,10 +29,62 @@ type Vuln struct {
 // If packagePath is empty, it returns all entries for the module at version.
 // If there is an error, VulnsForPackage returns a single Vuln that describes the error.
 func VulnsForPackage(ctx context.Context, modulePath, version, packagePath string, vc *Client) []Vuln {
-	if vc == nil {
-		return nil
+	entries, err := EntriesForPackage(ctx, modulePath, version, packagePath, vc)
+	if err != nil {
+		return []Vuln{{Details: fmt.Sprintf("could not get vulnerability data: %v", err)}}
 	}
+	return toVulns(entries)
+}
 
+// EntriesForPackage returns the entries affecting the given package at
+// version, or all entries for the module if packagePath is empty.
+func EntriesForPackage(ctx context.Context, modulePath, version, packagePath string, vc *Client) ([]*osv.Entry, error) {
+	req := packageRequest(modulePath, version, packagePath)
+	if vc == nil || req == nil {
+		return nil, nil
+	}
+	return vc.ByPackage(ctx, req)
+}
+
+// FixedVersion returns the version that fixes e for the given package at
+// version (or for the module, if packagePath is empty): the latest fix among
+// the matching affected ranges, or "" if any of them is unfixed.
+func FixedVersion(e *osv.Entry, modulePath, version, packagePath string) string {
+	req := packageRequest(modulePath, version, packagePath)
+	if req == nil {
+		return ""
+	}
+	var latest string
+	for _, a := range e.Affected {
+		// Consider only the affected ranges that match req, as isAffected does.
+		if a.Module.Path != req.Module || !osv.AffectsSemver(a.Ranges, req.Version) {
+			continue
+		}
+		if req.Package != "" && len(a.EcosystemSpecific.Packages) > 0 &&
+			!slices.ContainsFunc(a.EcosystemSpecific.Packages, func(p osv.Package) bool { return p.Path == req.Package }) {
+			continue
+		}
+		f := osv.LatestFixedVersion(a.Ranges)
+		if f == "" {
+			return ""
+		}
+		if osv.LessSemver(latest, f) {
+			latest = f
+		}
+	}
+	switch {
+	case latest == "":
+		return ""
+	case modulePath == stdlib.ModulePath:
+		return "go" + latest
+	default:
+		return "v" + latest
+	}
+}
+
+// packageRequest returns the vulndb request for the given package, or nil if
+// vulnerabilities should not be reported.
+func packageRequest(modulePath, version, packagePath string) *PackageRequest {
 	// Handle special module paths.
 	if modulePath == stdlib.ModulePath {
 		// Stdlib pages requested at master will map to a pseudo version
@@ -48,14 +101,7 @@ func VulnsForPackage(ctx context.Context, modulePath, version, packagePath strin
 			modulePath = osv.GoStdModulePath
 		}
 	}
-
-	// Get all the vulns for this package/version.
-	entries, err := vc.ByPackage(ctx, &PackageRequest{Module: modulePath, Package: packagePath, Version: version})
-	if err != nil {
-		return []Vuln{{Details: fmt.Sprintf("could not get vulnerability data: %v", err)}}
-	}
-
-	return toVulns(entries)
+	return &PackageRequest{Module: modulePath, Package: packagePath, Version: version}
 }
 
 func toVulns(entries []*osv.Entry) []Vuln {

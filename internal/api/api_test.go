@@ -33,6 +33,7 @@ func TestServeVulnerabilities(t *testing.T) {
 		{
 			ID:      "VULN-1",
 			Summary: "Vulnerability 1",
+			Details: "Details 1",
 			Affected: []osv.Affected{
 				{
 					Module: osv.Module{Path: "example.com"},
@@ -43,6 +44,7 @@ func TestServeVulnerabilities(t *testing.T) {
 		{
 			ID:      "VULN-2",
 			Summary: "Vulnerability 2",
+			Details: "Details 2",
 			Affected: []osv.Affected{
 				{
 					Module: osv.Module{Path: "example.com"},
@@ -58,6 +60,7 @@ func TestServeVulnerabilities(t *testing.T) {
 		{
 			ID:      "VULN-3",
 			Summary: "Vulnerability 3",
+			Details: "Details 3",
 			Affected: []osv.Affected{
 				{
 					Module: osv.Module{Path: "example.com"},
@@ -116,9 +119,9 @@ func TestServeVulnerabilities(t *testing.T) {
 	insertModule("v1.0.0")
 	insertModule("v1.2.0")
 
-	vuln1 := Vulnerability{ID: "VULN-1", Details: "Vulnerability 1"}
-	vuln2 := Vulnerability{ID: "VULN-2", Details: "Vulnerability 2"}
-	vuln3 := Vulnerability{ID: "VULN-3", Details: "Vulnerability 3"}
+	vuln1 := Vulnerability{ID: "VULN-1", Summary: "Vulnerability 1", Details: "Details 1", FixedVersion: "v1.1.0"}
+	vuln2 := Vulnerability{ID: "VULN-2", Summary: "Vulnerability 2", Details: "Details 2", FixedVersion: "v1.1.0"}
+	vuln3 := Vulnerability{ID: "VULN-3", Summary: "Vulnerability 3", Details: "Details 3", FixedVersion: "v1.1.0"}
 
 	for _, test := range []struct {
 		name       string
@@ -161,27 +164,21 @@ func TestServeVulnerabilities(t *testing.T) {
 			wantStatus: http.StatusOK,
 			want:       []Vulnerability{vuln2},
 		},
-		// Summary and FixedVersion are currently unpopulated, so filters see "".
 		{
-			name:       "filter by summary empty",
-			url:        `/v1/vulns/example.com?version=v1.0.0&filter=summary==""`,
+			name:       "filter by summary",
+			url:        `/v1/vulns/example.com?version=v1.0.0&filter=contains(summary,"2")`,
 			wantStatus: http.StatusOK,
-			want:       []Vulnerability{vuln1, vuln2, vuln3},
+			want:       []Vulnerability{vuln2},
 		},
 		{
-			name:       "filter by summary non-empty",
-			url:        `/v1/vulns/example.com?version=v1.0.0&filter=summary!=""`,
+			name:       "filter by fixedVersion",
+			url:        `/v1/vulns/example.com?version=v1.0.0&filter=fixedVersion=="v1.1.0"`,
 			wantStatus: http.StatusOK,
+			want:       []Vulnerability{vuln1, vuln2, vuln3},
 		},
 		{
 			name:       "filter by fixedVersion empty",
 			url:        `/v1/vulns/example.com?version=v1.0.0&filter=fixedVersion==""`,
-			wantStatus: http.StatusOK,
-			want:       []Vulnerability{vuln1, vuln2, vuln3},
-		},
-		{
-			name:       "filter by fixedVersion non-empty",
-			url:        `/v1/vulns/example.com?version=v1.0.0&filter=fixedVersion!=""`,
 			wantStatus: http.StatusOK,
 		},
 		{

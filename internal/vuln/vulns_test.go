@@ -416,3 +416,78 @@ func TestAffectedComponents(t *testing.T) {
 		})
 	}
 }
+
+func TestFixedVersion(t *testing.T) {
+	affected := func(mod, pkg string, events ...osv.RangeEvent) osv.Affected {
+		a := osv.Affected{
+			Module: osv.Module{Path: mod},
+			Ranges: []osv.Range{{Type: osv.RangeTypeSemver, Events: events}},
+		}
+		if pkg != "" {
+			a.EcosystemSpecific.Packages = []osv.Package{{Path: pkg}}
+		}
+		return a
+	}
+	multiPkg := &osv.Entry{Affected: []osv.Affected{
+		affected("example.com", "example.com/a", osv.RangeEvent{Introduced: "0"}, osv.RangeEvent{Fixed: "1.1.0"}),
+		affected("example.com", "example.com/b", osv.RangeEvent{Introduced: "0"}, osv.RangeEvent{Fixed: "1.2.0"}),
+	}}
+	for _, test := range []struct {
+		name                      string
+		entry                     *osv.Entry
+		modPath, version, pkgPath string
+		want                      string
+	}{
+		{
+			name:    "matching package fix",
+			entry:   multiPkg,
+			modPath: "example.com", version: "v1.0.0", pkgPath: "example.com/a",
+			want: "v1.1.0",
+		},
+		{
+			name:    "module-level highest fix across packages",
+			entry:   multiPkg,
+			modPath: "example.com", version: "v1.0.0",
+			want: "v1.2.0",
+		},
+		{
+			name: "any matching range unfixed returns empty",
+			entry: &osv.Entry{Affected: []osv.Affected{
+				affected("example.com", "example.com/a", osv.RangeEvent{Introduced: "0"}, osv.RangeEvent{Fixed: "1.1.0"}),
+				affected("example.com", "example.com/b", osv.RangeEvent{Introduced: "0"}),
+			}},
+			modPath: "example.com", version: "v1.0.0",
+			want: "",
+		},
+		{
+			name: "reintroduced without fix returns empty",
+			entry: &osv.Entry{Affected: []osv.Affected{
+				affected("example.com", "", osv.RangeEvent{Introduced: "0"}, osv.RangeEvent{Fixed: "1.1.0"}, osv.RangeEvent{Introduced: "1.2.0"}),
+			}},
+			modPath: "example.com", version: "v1.0.0",
+			want: "",
+		},
+		{
+			name: "stdlib uses go prefix",
+			entry: &osv.Entry{Affected: []osv.Affected{
+				affected(osv.GoStdModulePath, "net/http", osv.RangeEvent{Introduced: "0"}, osv.RangeEvent{Fixed: "1.21.5"}),
+			}},
+			modPath: "std", version: "v1.21.0", pkgPath: "net/http",
+			want: "go1.21.5",
+		},
+		{
+			name: "toolchain cmd uses go prefix",
+			entry: &osv.Entry{Affected: []osv.Affected{
+				affected(osv.GoCmdModulePath, "cmd/go", osv.RangeEvent{Introduced: "0"}, osv.RangeEvent{Fixed: "1.21.6"}),
+			}},
+			modPath: "std", version: "v1.21.0", pkgPath: "cmd/go",
+			want: "go1.21.6",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := FixedVersion(test.entry, test.modPath, test.version, test.pkgPath); got != test.want {
+				t.Errorf("FixedVersion() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}

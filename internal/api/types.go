@@ -140,11 +140,9 @@ type SearchResult struct {
 
 // Vulnerability is a vulnerability in /v1/vulns/{modulePath}.
 type Vulnerability struct {
-	ID string `json:"id"`
-	// Summary is not populated.
-	Summary string `json:"summary"`
-	Details string `json:"details"`
-	// FixedVersion is not populated.
+	ID           string `json:"id"`
+	Summary      string `json:"summary"`
+	Details      string `json:"details"`
 	FixedVersion string `json:"fixedVersion"`
 }
 

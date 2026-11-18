@@ -1148,14 +1148,12 @@
             "type": "string"
           },
           "fixedVersion": {
-            "description": "FixedVersion is not populated.",
             "type": "string"
           },
           "id": {
             "type": "string"
           },
           "summary": {
-            "description": "Summary is not populated.",
             "type": "string"
           }
         },
