@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/derrors"
@@ -425,8 +426,18 @@ func ServeSearch(w http.ResponseWriter, r *http.Request, ds internal.DataSource)
 		return err
 	}
 
-	if params.Query == "" {
+	query := strings.TrimSpace(params.Query)
+	if query == "" {
 		return BadRequest("missing query", "provide the query by using the query parameter 'q'")
+	}
+	symbol := strings.TrimSpace(params.Symbol)
+	if symbol != "" {
+		if strings.ContainsFunc(symbol, unicode.IsSpace) {
+			return BadRequest("invalid symbol", "the 'symbol' query parameter must be a single symbol name without whitespace")
+		}
+		// DataSource.Search requires the symbol name to appear as a word in q
+		// whenever SymbolFilter is set (matching the frontend's #symbol syntax).
+		query = query + " " + symbol
 	}
 
 	dbLimit := maxSearchResults
@@ -441,11 +452,11 @@ func ServeSearch(w http.ResponseWriter, r *http.Request, ds internal.DataSource)
 		dbLimit = min(offset+limit+1, maxSearchResults)
 	}
 
-	dbresults, err := ds.Search(r.Context(), params.Query, internal.SearchOptions{
+	dbresults, err := ds.Search(r.Context(), query, internal.SearchOptions{
 		MaxResults:     dbLimit,
 		MaxResultCount: maxSearchResults,
-		SearchSymbols:  params.Symbol != "",
-		SymbolFilter:   params.Symbol,
+		SearchSymbols:  symbol != "",
+		SymbolFilter:   symbol,
 		// Don't group search results: packages in the same module and
 		// in modules with different major versions will all appear in
 		// the same flat list, sorted by score.

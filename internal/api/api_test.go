@@ -5,6 +5,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -344,6 +345,82 @@ func TestVersionInPath(t *testing.T) {
 			}
 			if !strings.Contains(w.Body.String(), "?version=v1.0.0") {
 				t.Errorf("body = %q, want substring '?version=v1.0.0'", w.Body.String())
+			}
+		})
+	}
+}
+
+type spySearchDataSource struct {
+	internal.DataSource
+	called   bool
+	gotQuery string
+	gotOpts  internal.SearchOptions
+}
+
+func (s *spySearchDataSource) Search(ctx context.Context, q string, opts internal.SearchOptions) ([]*internal.SearchResult, error) {
+	s.called = true
+	s.gotQuery = q
+	s.gotOpts = opts
+	return nil, nil
+}
+
+func TestServeSearchSymbol(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		url         string
+		wantMessage string // non-empty expects 400 Bad Request and no Search call
+		wantQuery   string
+		wantSymbol  string
+	}{
+		{name: "missing q", url: "/v1/search", wantMessage: "missing query"},
+		{name: "symbol without q", url: "/v1/search?symbol=ListenAndServe", wantMessage: "missing query"},
+		{name: "whitespace q with symbol", url: "/v1/search?q=+%09+&symbol=DB.Begin", wantMessage: "missing query"},
+		{name: "q only", url: "/v1/search?q=rate+limiter", wantQuery: "rate limiter"},
+		{name: "q with whitespace symbol", url: "/v1/search?q=yaml&symbol=+", wantQuery: "yaml"},
+		{name: "single-word q and symbol", url: "/v1/search?q=yaml&symbol=Unmarshal", wantQuery: "yaml Unmarshal", wantSymbol: "Unmarshal"},
+		{name: "multi-word q and dotted symbol", url: "/v1/search?q=time+rate&symbol=DB.Begin", wantQuery: "time rate DB.Begin", wantSymbol: "DB.Begin"},
+		{name: "path q and symbol", url: "/v1/search?q=golang.org/x/time&symbol=NewLimiter", wantQuery: "golang.org/x/time NewLimiter", wantSymbol: "NewLimiter"},
+		{name: "q equal to symbol not deduplicated", url: "/v1/search?q=yaml&symbol=yaml", wantQuery: "yaml yaml", wantSymbol: "yaml"},
+		{name: "surrounding whitespace trimmed", url: "/v1/search?q=+yaml+&symbol=+Unmarshal+", wantQuery: "yaml Unmarshal", wantSymbol: "Unmarshal"},
+		{name: "symbol with space rejected", url: "/v1/search?q=yaml&symbol=Foo+Bar", wantMessage: "invalid symbol"},
+		{name: "symbol with tab rejected", url: "/v1/search?q=yaml&symbol=Foo%09Bar", wantMessage: "invalid symbol"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ds := &spySearchDataSource{}
+			r := httptest.NewRequest("GET", test.url, nil)
+			w := httptest.NewRecorder()
+			if err := ServeSearch(w, r, ds); err != nil {
+				ServeError(w, r, err)
+			}
+			if test.wantMessage != "" {
+				if w.Code != http.StatusBadRequest {
+					t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusBadRequest, w.Body.String())
+				}
+				var got Error
+				if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+					t.Fatalf("unmarshal error body: %v (body: %s)", err, w.Body.String())
+				}
+				if got.Message != test.wantMessage {
+					t.Errorf("error message = %q, want %q", got.Message, test.wantMessage)
+				}
+				if ds.called {
+					t.Errorf("ds.Search called = true, want false")
+				}
+				return
+			}
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusOK, w.Body.String())
+			}
+			if !ds.called {
+				t.Fatalf("ds.Search was not called")
+			}
+			if ds.gotQuery != test.wantQuery {
+				t.Errorf("Search query = %q, want %q", ds.gotQuery, test.wantQuery)
+			}
+			wantSearchSymbols := test.wantSymbol != ""
+			if ds.gotOpts.SearchSymbols != wantSearchSymbols || ds.gotOpts.SymbolFilter != test.wantSymbol {
+				t.Errorf("SearchOptions = {SearchSymbols:%v, SymbolFilter:%q}, want {%v, %q}",
+					ds.gotOpts.SearchSymbols, ds.gotOpts.SymbolFilter, wantSearchSymbols, test.wantSymbol)
 			}
 		})
 	}
