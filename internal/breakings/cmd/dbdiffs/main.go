@@ -5,8 +5,10 @@
 // The dbdiffs command connects to a pkgsite database and prints the breaking
 // changes between consecutive versions of a module.
 //
-// Only release versions at v1 or higher are considered, and only packages that
-// other modules can import: commands and internal packages are ignored.
+// Only non-retracted release versions at v1 or higher are considered, and
+// transitions across major versions (e.g. v1 -> v2+incompatible) are skipped.
+// Only packages that other modules can import are checked: commands and
+// internal packages are ignored.
 //
 // The database connection is configured with the GO_DISCOVERY_DATABASE_*
 // environment variables; see doc/postgres.md.
@@ -16,6 +18,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -104,60 +107,185 @@ func run(ctx context.Context, dbConnInfo, modulePath string) error {
 		fmt.Println("nothing to compare")
 		return nil
 	}
-
-	prev, err := breakablePackages(ctx, db, modulePath, versions[0])
-	if err != nil {
-		return err
+	if !hasComparableVersions(versions) {
+		fmt.Println("nothing to compare (no same-major pair)")
+		return nil
 	}
-	for i := 1; i < len(versions); i++ {
-		curr, err := breakablePackages(ctx, db, modulePath, versions[i])
+
+	return diffVersions(os.Stdout, versions, func(ver string) (map[string]*pkg, error) {
+		return breakablePackages(ctx, db, modulePath, ver)
+	})
+}
+
+// sameMajor reports whether a and b are valid semantic versions with the same
+// major version.
+func sameMajor(a, b string) bool {
+	m := semver.Major(a)
+	return m != "" && m == semver.Major(b)
+}
+
+// hasSameMajorNeighbor reports whether versions[i] has an adjacent version with
+// the same major version. versions must be sorted in increasing semver order.
+func hasSameMajorNeighbor(versions []string, i int) bool {
+	return (i > 0 && sameMajor(versions[i-1], versions[i])) ||
+		(i+1 < len(versions) && sameMajor(versions[i], versions[i+1]))
+}
+
+// hasComparableVersions reports whether versions, which must be sorted in
+// increasing semver order, contains at least one pair of consecutive versions
+// with the same major version.
+func hasComparableVersions(versions []string) bool {
+	if len(versions) < 2 {
+		return false
+	}
+	for i := range len(versions) - 1 {
+		if sameMajor(versions[i], versions[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// loadFunc loads the breakable packages of a module at the given version.
+type loadFunc func(version string) (map[string]*pkg, error)
+
+// diffVersions writes breaking changes between consecutive same-major versions
+// in versions (which must be sorted in increasing semver order). Transitions
+// across major versions (such as v1 -> v2+incompatible) are skipped, and
+// versions with no same-major neighbor are not loaded.
+func diffVersions(w io.Writer, versions []string, load loadFunc) error {
+	var (
+		prev    map[string]*pkg
+		prevVer string
+	)
+	for i, ver := range versions {
+		// Release the previous major version's packages before loading the next
+		// major version so they can be garbage-collected during the load. This
+		// also covers the case where ver has no same-major neighbor: prevVer, if
+		// any, must then be from a different major version.
+		if prev != nil && !sameMajor(prevVer, ver) {
+			prev = nil
+			prevVer = ""
+		}
+		if !hasSameMajorNeighbor(versions, i) {
+			continue
+		}
+		curr, err := load(ver)
 		if err != nil {
 			return err
 		}
-		if err := printChanges(os.Stdout, versions[i-1], versions[i], prev, curr); err != nil {
-			return err
+		if prev != nil {
+			if err := printChanges(w, prevVer, ver, prev, curr); err != nil {
+				return err
+			}
 		}
 		prev = curr
+		prevVer = ver
 	}
 	return nil
 }
 
-// breakableVersions returns the versions of modulePath for which a breaking
-// change matters, in increasing order. Those are the release versions other
-// than v0. It also returns the number of release versions in total.
+// latestModuleVersions returns the latest_module_versions entry for modulePath,
+// used to identify retracted versions. If no row exists or status is not 200,
+// there is no retraction information; it logs that and returns nil, nil, and
+// the caller proceeds without filtering retracted versions.
 //
-// NOTE: This includes v2+incompatible versions. Since v2+incompatible has the same
-// path as v1 versions, it makes sense to include it.
+// This mirrors getLatestModuleVersions in internal/postgres/version.go; the
+// query is run directly against *database.DB to avoid instantiating
+// postgres.New, which spawns a background poller.
+func latestModuleVersions(ctx context.Context, db *database.DB, modulePath string) (*internal.LatestModuleVersions, error) {
+	var (
+		raw, cooked, good string
+		goModBytes        []byte
+		status            int
+	)
+	err := db.QueryRow(ctx, `
+		SELECT r.raw_version, r.cooked_version, r.good_version, r.raw_go_mod_bytes, r.status
+		FROM latest_module_versions r
+		INNER JOIN paths p ON p.id = r.module_path_id
+		WHERE p.path = $1
+	`, modulePath).Scan(&raw, &cooked, &good, &goModBytes, &status)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			log.Printf("%s: no latest-version info; not filtering retracted versions", modulePath)
+			return nil, nil
+		}
+		return nil, fmt.Errorf("latestModuleVersions(%q): %w", modulePath, err)
+	}
+	if status != 200 {
+		log.Printf("%s: latest-version info has status %d; not filtering retracted versions", modulePath, status)
+		return nil, nil
+	}
+	lmv, err := internal.NewLatestModuleVersions(modulePath, raw, cooked, good, goModBytes)
+	if err != nil {
+		return nil, fmt.Errorf("latestModuleVersions(%q): %w", modulePath, err)
+	}
+	return lmv, nil
+}
+
+// breakableVersions returns the versions of modulePath for which a breaking
+// change matters, in increasing order. Those are the non-retracted release
+// versions other than v0. It also returns the number of release versions in
+// total (including v0 and retracted versions).
+//
+// NOTE: This includes v2+incompatible versions so changes within the same major
+// version (e.g. v2.0.0+incompatible -> v2.1.0+incompatible) are still checked;
+// transitions across major versions are skipped when diffing.
 func breakableVersions(ctx context.Context, db *database.DB, modulePath string) (int, []string, error) {
+	lmv, err := latestModuleVersions(ctx, db, modulePath)
+	if err != nil {
+		return 0, nil, err
+	}
 	const query = `
 		SELECT version
 		FROM modules
 		WHERE module_path = $1
 		  AND version_type = 'release'
 	`
-	var versions []string
-	nRelVersions := 0
-	err := db.RunQuery(ctx, query, func(rows *sql.Rows) error {
+	var raw []string
+	err = db.RunQuery(ctx, query, func(rows *sql.Rows) error {
 		var v string
 		if err := rows.Scan(&v); err != nil {
 			return err
 		}
-		nRelVersions++
-		// v0 versions do not need to be compatible.
-		if semver.Major(v) != "v0" {
-			versions = append(versions, v)
-		}
+		raw = append(raw, v)
 		return nil
 	}, modulePath)
 	if err != nil {
 		return 0, nil, err
+	}
+	return len(raw), filterBreakableVersions(raw, lmv), nil
+}
+
+// filterBreakableVersions returns the non-retracted release versions at v1 or
+// higher from raw, sorted in increasing semver order and deduplicated.
+// Prerelease versions are dropped even though the caller's query should not
+// return them; +incompatible versions are not prereleases and are kept.
+func filterBreakableVersions(raw []string, lmv *internal.LatestModuleVersions) []string {
+	var versions []string
+	for _, v := range raw {
+		// Skip invalid versions, and v0 and prerelease versions, which do not
+		// need to be compatible.
+		m := semver.Major(v)
+		if m == "" || m == "v0" || semver.Prerelease(v) != "" {
+			continue
+		}
+		// IsRetracted compares with semver.Compare, which ignores build metadata,
+		// so a retract range like [v2.0.0, v2.9.9] also retracts v2.5.0+incompatible.
+		// That matches the go command's behavior.
+		if lmv != nil && lmv.IsRetracted(v) {
+			continue
+		}
+		versions = append(versions, v)
 	}
 	slices.SortFunc(versions, func(a, b string) int {
 		// semver.Compare ignores build metadata (such as "+incompatible"),
 		// so fall back to cmp.Compare for a deterministic order.
 		return cmp.Or(semver.Compare(a, b), cmp.Compare(a, b))
 	})
-	return nRelVersions, versions, nil
+	// (module_path, version) is the primary key of the modules table, so there
+	// should be no duplicates; this is purely defensive.
+	return slices.Compact(versions)
 }
 
 // breakablePackages returns the packages of modulePath at version for which

@@ -6,12 +6,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/breakings"
 )
 
@@ -211,4 +213,226 @@ func TestBreakablePackagesQuery(t *testing.T) {
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("breakablePackagesQuery mismatch (-want, +got):\n%s", diff)
 	}
+}
+
+func TestFilterBreakableVersions(t *testing.T) {
+	goMod := `module example.com/m
+
+retract (
+	v1.1.0 // bad release
+	[v1.4.0, v1.5.2]
+	[v2.0.0-alpha.1+incompatible, v2.9.9+incompatible]
+)
+`
+	lmv, err := internal.NewLatestModuleVersions("example.com/m", "v1.5.2", "v1.2.0", "v1.2.0", []byte(goMod))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw := []string{
+		"",
+		"not-semver",
+		"v0.1.0",
+		"v0.37.2",
+		"v1.0.0",
+		"v1.1.0",
+		"v1.2.0",
+		"v1.2.0",
+		"v1.3.0-beta.1",
+		"v1.4.0",
+		"v1.5.2",
+		"v2.0.0+incompatible",
+		"v2.5.0+incompatible",
+		"v3.0.0+incompatible",
+		"v3.1.0-rc.1+incompatible",
+		"v4.0.0-pre",
+	}
+	got := filterBreakableVersions(raw, lmv)
+	want := []string{"v1.0.0", "v1.2.0", "v3.0.0+incompatible"}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("filterBreakableVersions with lmv mismatch (-want +got):\n%s", diff)
+	}
+
+	gotNil := filterBreakableVersions([]string{"v0.1.0", "v2.0.0+incompatible", "v1.0.0"}, nil)
+	wantNil := []string{"v1.0.0", "v2.0.0+incompatible"}
+	if diff := cmp.Diff(wantNil, gotNil); diff != "" {
+		t.Errorf("filterBreakableVersions with nil lmv mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestDiffVersionsSkipsCrossMajor(t *testing.T) {
+	newPkg := func(path, version, src string) *pkg {
+		t.Helper()
+		f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		api, err := breakings.NewAPI(path, version, []*ast.File{f})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &pkg{path: path, version: version, api: api}
+	}
+
+	byVer := map[string]map[string]*pkg{
+		"v1.0.0":              {"m/p": newPkg("m/p", "v1.0.0", "package p; func V1A() {}")},
+		"v1.1.0":              {"m/p": newPkg("m/p", "v1.1.0", "package p; func V1B() {}")},
+		"v2.0.0+incompatible": {"m/p": newPkg("m/p", "v2.0.0+incompatible", "package p; func V2A() {}")},
+		"v2.1.0+incompatible": {"m/p": newPkg("m/p", "v2.1.0+incompatible", "package p; func V2B() {}")},
+		"v3.0.0+incompatible": {"m/p": newPkg("m/p", "v3.0.0+incompatible", "package p; func V3A() {}")},
+		"v3.1.0+incompatible": {"m/p": newPkg("m/p", "v3.1.0+incompatible", "package p; func V3B() {}")},
+	}
+
+	for _, tc := range []struct {
+		vers []string
+		want bool
+	}{
+		{nil, false},
+		{[]string{"v1.0.0"}, false},
+		{[]string{"v1.0.0", "v2.0.0+incompatible", "v3.0.0+incompatible"}, false},
+		{[]string{"v1.0.0", "v1.1.0"}, true},
+		{[]string{"v1.0.0", "v2.0.0+incompatible", "v2.1.0+incompatible"}, true},
+	} {
+		if got := hasComparableVersions(tc.vers); got != tc.want {
+			t.Errorf("hasComparableVersions(%v) = %t, want %t", tc.vers, got, tc.want)
+		}
+	}
+
+	t.Run("isolated solo major skipped", func(t *testing.T) {
+		versions := []string{
+			"v1.0.0",
+			"v1.1.0",
+			"v2.0.0+incompatible",
+			"v3.0.0+incompatible",
+			"v3.1.0+incompatible",
+		}
+		var loaded []string
+		var buf bytes.Buffer
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+			loaded = append(loaded, ver)
+			return byVer[ver], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLoaded := []string{"v1.0.0", "v1.1.0", "v3.0.0+incompatible", "v3.1.0+incompatible"}
+		if diff := cmp.Diff(wantLoaded, loaded); diff != "" {
+			t.Errorf("loaded versions mismatch (-want +got):\n%s", diff)
+		}
+		wantOut := `v1.0.0 -> v1.1.0:
+  m/p:
+    V1A: breaking
+      old: func V1A()
+      new: (none)
+v3.0.0+incompatible -> v3.1.0+incompatible:
+  m/p:
+    V3A: breaking
+      old: func V3A()
+      new: (none)
+`
+		if diff := cmp.Diff(wantOut, buf.String()); diff != "" {
+			t.Errorf("output mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("trailing isolated major skipped", func(t *testing.T) {
+		versions := []string{"v1.0.0", "v1.1.0", "v2.0.0+incompatible"}
+		var loaded []string
+		var buf bytes.Buffer
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+			loaded = append(loaded, ver)
+			return byVer[ver], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLoaded := []string{"v1.0.0", "v1.1.0"}
+		if diff := cmp.Diff(wantLoaded, loaded); diff != "" {
+			t.Errorf("loaded versions mismatch (-want +got):\n%s", diff)
+		}
+		wantOut := `v1.0.0 -> v1.1.0:
+  m/p:
+    V1A: breaking
+      old: func V1A()
+      new: (none)
+`
+		if diff := cmp.Diff(wantOut, buf.String()); diff != "" {
+			t.Errorf("output mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("leading isolated major skipped", func(t *testing.T) {
+		versions := []string{"v1.0.0", "v2.0.0+incompatible", "v2.1.0+incompatible"}
+		var loaded []string
+		var buf bytes.Buffer
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+			loaded = append(loaded, ver)
+			return byVer[ver], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantLoaded := []string{"v2.0.0+incompatible", "v2.1.0+incompatible"}
+		if diff := cmp.Diff(wantLoaded, loaded); diff != "" {
+			t.Errorf("loaded versions mismatch (-want +got):\n%s", diff)
+		}
+		wantOut := `v2.0.0+incompatible -> v2.1.0+incompatible:
+  m/p:
+    V2A: breaking
+      old: func V2A()
+      new: (none)
+`
+		if diff := cmp.Diff(wantOut, buf.String()); diff != "" {
+			t.Errorf("output mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("adjacent major series skips cross-major diff", func(t *testing.T) {
+		versions := []string{
+			"v1.0.0",
+			"v1.1.0",
+			"v2.0.0+incompatible",
+			"v2.1.0+incompatible",
+		}
+		var loaded []string
+		var buf bytes.Buffer
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+			loaded = append(loaded, ver)
+			return byVer[ver], nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(versions, loaded); diff != "" {
+			t.Errorf("loaded versions mismatch (-want +got):\n%s", diff)
+		}
+		wantOut := `v1.0.0 -> v1.1.0:
+  m/p:
+    V1A: breaking
+      old: func V1A()
+      new: (none)
+v2.0.0+incompatible -> v2.1.0+incompatible:
+  m/p:
+    V2A: breaking
+      old: func V2A()
+      new: (none)
+`
+		if diff := cmp.Diff(wantOut, buf.String()); diff != "" {
+			t.Errorf("output mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("load error propagated", func(t *testing.T) {
+		wantErr := errors.New("load failed")
+		var buf bytes.Buffer
+		err := diffVersions(&buf, []string{"v1.0.0", "v1.1.0"}, func(ver string) (map[string]*pkg, error) {
+			if ver == "v1.1.0" {
+				return nil, wantErr
+			}
+			return byVer[ver], nil
+		})
+		if !errors.Is(err, wantErr) {
+			t.Errorf("diffVersions error = %v, want %v", err, wantErr)
+		}
+	})
 }
