@@ -9,19 +9,25 @@ package frontend
 
 import (
 	"bytes"
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/printer"
 	"go/token"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/mod/semver"
 	"golang.org/x/pkgsite/internal"
+	"golang.org/x/pkgsite/internal/breakings"
+	"golang.org/x/pkgsite/internal/derrors"
 	"golang.org/x/pkgsite/internal/godoc"
 	"golang.org/x/pkgsite/internal/godoc/dochtml"
+	"golang.org/x/pkgsite/internal/log"
 	"golang.org/x/pkgsite/internal/version"
 	"golang.org/x/text/language"
 	"golang.org/x/text/message"
@@ -77,6 +83,20 @@ symbols that are commented. The format of the comments doesn't matter.
 5: top 100`,
 		MaxScore: 5,
 	}
+
+	breakingReleasesEval = &evalType{
+		Label: "Breaking releases",
+		Description: `The fraction of the most recent releases of this package with at least one breaking change.
+Considers up to the most recent 11 non-retracted stable releases (v1+) of the module, regardless of the version shown, so at most 10 releases are compared with their predecessor.
+Ignores call-compatible changes, documented exemptions, major-version jumps (e.g. +incompatible), and versions without documentation.
+0: too few versions, exempt, not applicable, or unavailable
+1: every release breaks
+2: more than half of the releases break
+3: more than a quarter, up to half
+4: up to a quarter
+5: no release breaks`,
+		MaxScore: 5,
+	}
 )
 
 type eval struct {
@@ -90,7 +110,9 @@ type evalsDetails struct {
 }
 
 func fetchEvalsDetails(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) (*evalsDetails, error) {
-	u, err := ds.GetUnit(ctx, um, internal.WithLicenses|internal.WithDocsSource, internal.BuildContext{})
+	// WithMain is required for the postgres DataSource to populate
+	// u.Documentation at all; WithDocsSource alone is not enough.
+	u, err := ds.GetUnit(ctx, um, internal.WithMain|internal.WithLicenses|internal.WithDocsSource, internal.BuildContext{})
 	if err != nil {
 		return nil, err
 	}
@@ -141,8 +163,19 @@ func fetchEvalsDetails(ctx context.Context, ds internal.DataSource, um *internal
 	}
 	impEval := evalImporterRank(numModules, rank)
 
+	var brkEval eval
+	brk, err := computeBreakingReleases(ctx, ds, um, docPkg)
+	if err != nil {
+		// A failure to load or analyze one of the previous versions should not
+		// take down the other evals.
+		log.Errorf(ctx, "computeBreakingReleases(%s@%s): %v", um.Path, um.Version, err)
+		brkEval = eval{Type: breakingReleasesEval, Value: "unavailable"}
+	} else {
+		brkEval = evalBreakingReleases(brk)
+	}
+
 	return &evalsDetails{
-		Evals: []eval{licEval, modEval, docEval, impEval},
+		Evals: []eval{licEval, modEval, docEval, impEval, brkEval},
 	}, nil
 }
 
@@ -197,6 +230,229 @@ func evalImporterRank(numModules, rank int) eval {
 		e.Score = 1
 	}
 	e.Value = message.NewPrinter(language.English).Sprint(rank)
+	return e
+}
+
+// maxBreakableVersions is the number of versions considered by
+// computeBreakingReleases, so at most maxBreakableVersions-1 releases are
+// compared with their predecessor.
+const maxBreakableVersions = 11
+
+// breakingReleases is the result of computeBreakingReleases.
+type breakingReleases struct {
+	// breaking is the number of releases with at least one breaking change
+	// relative to their predecessor.
+	breaking int
+	// releases is the number of releases compared with their predecessor,
+	// that is, the number of same-major version transitions. It is -1 if the
+	// unit is not a breakable package (not a package, a command, or an
+	// internal package), and 0 if there are no comparable same-major versions
+	// with documentation.
+	releases int
+	// exempt reports whether the package at its latest breakable version is
+	// exempt from breaking-change checks (see breakings.PackageExemptReason).
+	// If so, breaking and releases are 0.
+	exempt bool
+}
+
+// computeBreakingReleases returns the number of releases of the package
+// described by um that have at least one breaking change relative to the
+// previous release, and the number of releases compared, over its last
+// maxBreakableVersions (at most) non-retracted release versions (v1 or higher,
+// in the same module), starting from the latest version. Transitions across
+// major versions (such as v1 -> v2+incompatible) are skipped. Call-compatible
+// and exempt changes are ignored, and nothing is compared if the package
+// itself is exempt.
+//
+// If currentDocPkg is non-nil, it is reused for um.Version to avoid reloading it.
+func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta, currentDocPkg *godoc.Package) (breakingReleases, error) {
+	if !um.IsPackage() || um.IsCommand() || isInternalPath(um.Path) {
+		return breakingReleases{releases: -1}, nil
+	}
+
+	loadAPI := func(ver string) (*breakings.API, error) {
+		var docPkg *godoc.Package
+		if ver == um.Version && currentDocPkg != nil {
+			docPkg = currentDocPkg
+		} else {
+			vum := *um
+			vum.Version = ver
+			// TODO: GetUnit with WithMain also fetches the README, symbol
+			// history and more, for each of up to maxBreakableVersions
+			// versions on every page view. Add a DataSource method that
+			// returns only the documentation source, or cache the result.
+			vu, err := ds.GetUnit(ctx, &vum, internal.WithMain|internal.WithDocsSource, internal.BuildContext{})
+			if err != nil {
+				if errors.Is(err, derrors.NotFound) {
+					return nil, nil
+				}
+				return nil, err
+			}
+			if len(vu.Documentation) == 0 || len(vu.Documentation[0].Source) == 0 {
+				return nil, nil
+			}
+			docPkg, err = godoc.DecodePackage(vu.Documentation[0].Source)
+			if err != nil {
+				// There's something wrong with this version of the package, and
+				// since versions never change, there always will be. Skip it
+				// instead of providing no information for the entire set of
+				// releases. Only DataSource errors are returned.
+				log.Debugf(ctx, "%s@%s: decoding package: %v", um.Path, ver, err)
+				return nil, nil
+			}
+		}
+		if isMainPackage(docPkg) {
+			return nil, nil
+		}
+		api, err := breakings.NewAPIFromPackage(um.Path, ver, docPkg)
+		if err != nil {
+			// See the comment on DecodePackage above.
+			log.Debugf(ctx, "%s@%s: constructing API: %v", um.Path, ver, err)
+			return nil, nil
+		}
+		return api, nil
+	}
+
+	infos, _, err := ds.GetPathVersions(ctx, um.Path, "", 0, version.TypeRelease)
+	if err != nil {
+		return breakingReleases{}, err
+	}
+	var (
+		versions     []string
+		latestCompat *internal.ModuleInfo // latest non-retracted compatible release
+	)
+	for _, mi := range infos {
+		// Keep only non-retracted release versions from the same module path at
+		// v1 or higher. Different major-version modules (e.g. /v2) are allowed
+		// to break compatibility, and v0 releases carry no compatibility guarantee.
+		if mi.ModulePath != um.ModulePath || mi.Retracted {
+			continue
+		}
+		if !version.IsIncompatible(mi.Version) && (latestCompat == nil || version.Later(mi.Version, latestCompat.Version)) {
+			latestCompat = mi
+		}
+		if m := semver.Major(mi.Version); m != "" && m != "v0" {
+			versions = append(versions, mi.Version)
+		}
+	}
+	// Like the go command (see version.LatestVersion), ignore +incompatible
+	// versions if the latest compatible version has a go.mod file: the module
+	// has adopted proper versioning, and the +incompatible versions are
+	// superseded pre-module tags. Otherwise, being later in semver order,
+	// they would displace the live versions from the window below.
+	if latestCompat != nil && latestCompat.HasGoMod {
+		versions = slices.DeleteFunc(versions, version.IsIncompatible)
+	}
+	slices.SortFunc(versions, func(a, b string) int {
+		// semver.Compare ignores build metadata (such as "+incompatible"),
+		// so fall back to cmp.Compare for a deterministic order.
+		return cmp.Or(semver.Compare(a, b), cmp.Compare(a, b))
+	})
+	versions = slices.Compact(versions)
+	if len(versions) > maxBreakableVersions {
+		versions = versions[len(versions)-maxBreakableVersions:]
+	}
+	if len(versions) < 2 {
+		return breakingReleases{}, nil
+	}
+
+	// An exempt package (experimental, deprecated, private, ...) makes no
+	// compatibility promises, so there is nothing to score. Check the latest
+	// breakable version so the result does not depend on um.Version.
+	latestVer := versions[len(versions)-1]
+	latestAPI, err := loadAPI(latestVer)
+	if err != nil {
+		return breakingReleases{}, err
+	}
+	if latestAPI != nil && latestAPI.PackageExemptReason() != "" {
+		return breakingReleases{exempt: true}, nil
+	}
+
+	var (
+		res     breakingReleases
+		prev    *breakings.API
+		prevVer string
+	)
+	for i, ver := range versions {
+		hasNeighbor := (i > 0 && sameMajorVersion(versions[i-1], ver)) ||
+			(i+1 < len(versions) && sameMajorVersion(ver, versions[i+1]))
+		if !hasNeighbor {
+			prev = nil
+			prevVer = ""
+			continue
+		}
+		var curr *breakings.API
+		if ver == latestVer {
+			curr = latestAPI
+		} else {
+			curr, err = loadAPI(ver)
+			if err != nil {
+				return breakingReleases{}, err
+			}
+		}
+		if prev != nil && curr != nil && sameMajorVersion(prevVer, ver) {
+			res.releases++
+			for _, kind := range prev.Changes(curr) {
+				if kind == breakings.ChangeBreaking {
+					res.breaking++
+					break
+				}
+			}
+		}
+		prev = curr
+		prevVer = ver
+	}
+	return res, nil
+}
+
+func sameMajorVersion(a, b string) bool {
+	m := semver.Major(a)
+	return m != "" && m == semver.Major(b)
+}
+
+// isInternalPath reports whether path is the import path of an internal package.
+func isInternalPath(path string) bool {
+	return strings.Contains("/"+path+"/", "/internal/")
+}
+
+// isMainPackage reports whether docPkg represents a main package.
+func isMainPackage(docPkg *godoc.Package) bool {
+	for _, f := range docPkg.Files {
+		if f == nil || f.AST == nil || strings.HasSuffix(f.Name, "_test.go") {
+			continue
+		}
+		return f.AST.Name.Name == "main"
+	}
+	return false
+}
+
+// evalBreakingReleases converts the result of computeBreakingReleases into an
+// evaluation.
+func evalBreakingReleases(br breakingReleases) eval {
+	n, m := br.breaking, br.releases
+	e := eval{Type: breakingReleasesEval}
+	switch {
+	case m < 0:
+		e.Value = "not applicable"
+		return e
+	case br.exempt:
+		e.Value = "exempt"
+		return e
+	case m == 0:
+		e.Value = "too few versions"
+		return e
+	case n == 0:
+		e.Score = 5
+	case n == m:
+		e.Score = 1
+	case 4*n <= m: // at most a quarter
+		e.Score = 4
+	case 2*n <= m: // at most half
+		e.Score = 3
+	default: // more than half, but not all
+		e.Score = 2
+	}
+	e.Value = fmt.Sprintf("%d of %d", n, m)
 	return e
 }
 

@@ -6,6 +6,8 @@ package frontend
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -67,6 +69,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Score: 0,
 					Value: "no importers",
 				},
+				{
+					Type:  breakingReleasesEval,
+					Score: 0,
+					Value: "too few versions",
+				},
 			},
 		},
 		{
@@ -94,6 +101,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Type:  importerRankEval,
 					Score: 0,
 					Value: "no importers",
+				},
+				{
+					Type:  breakingReleasesEval,
+					Score: 0,
+					Value: "too few versions",
 				},
 			},
 		},
@@ -123,6 +135,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Score: 0,
 					Value: "no importers",
 				},
+				{
+					Type:  breakingReleasesEval,
+					Score: 0,
+					Value: "too few versions",
+				},
 			},
 		},
 		{
@@ -150,6 +167,11 @@ func TestFetchEvalsDetails(t *testing.T) {
 					Type:  importerRankEval,
 					Score: 0,
 					Value: "no importers",
+				},
+				{
+					Type:  breakingReleasesEval,
+					Score: 0,
+					Value: "too few versions",
 				},
 			},
 		},
@@ -183,6 +205,11 @@ func Bar() {}
 					Type:  importerRankEval,
 					Score: 0,
 					Value: "no importers",
+				},
+				{
+					Type:  breakingReleasesEval,
+					Score: 0,
+					Value: "too few versions",
 				},
 			},
 		},
@@ -221,6 +248,11 @@ func Baz() {}
 					Type:  importerRankEval,
 					Score: 0,
 					Value: "no importers",
+				},
+				{
+					Type:  breakingReleasesEval,
+					Score: 0,
+					Value: "too few versions",
 				},
 			},
 		},
@@ -359,6 +391,501 @@ func TestEvalImporterRank(t *testing.T) {
 			t.Errorf("evalImporterRank(%d, %d) mismatch (-want +got):\n%s", tc.numModules, tc.rank, diff)
 		}
 	}
+}
+
+func TestEvalBreakingReleases(t *testing.T) {
+	tests := []struct {
+		breaking  int
+		releases  int
+		wantScore int
+		wantValue string
+	}{
+		{0, -1, 0, "not applicable"},
+		{0, 0, 0, "too few versions"},
+		{0, 1, 5, "0 of 1"},
+		{0, 10, 5, "0 of 10"},
+		{1, 10, 4, "1 of 10"}, // 10%
+		{1, 4, 4, "1 of 4"},   // exactly a quarter
+		{2, 10, 4, "2 of 10"}, // 20%
+		{3, 10, 3, "3 of 10"}, // 30%
+		{1, 2, 3, "1 of 2"},   // exactly half
+		{5, 10, 3, "5 of 10"}, // exactly half
+		{6, 10, 2, "6 of 10"}, // 60%
+		{3, 4, 2, "3 of 4"},   // 75%
+		{9, 10, 2, "9 of 10"}, // 90%
+		{1, 1, 1, "1 of 1"},   // every release breaks
+		{10, 10, 1, "10 of 10"},
+	}
+	for _, tc := range tests {
+		got := evalBreakingReleases(breakingReleases{breaking: tc.breaking, releases: tc.releases})
+		want := eval{
+			Type:  breakingReleasesEval,
+			Score: tc.wantScore,
+			Value: tc.wantValue,
+		}
+		if diff := cmp.Diff(want, got, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
+			t.Errorf("evalBreakingReleases(%d, %d) mismatch (-want +got):\n%s", tc.breaking, tc.releases, diff)
+		}
+	}
+
+	got := evalBreakingReleases(breakingReleases{exempt: true})
+	want := eval{Type: breakingReleasesEval, Score: 0, Value: "exempt"}
+	if diff := cmp.Diff(want, got, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
+		t.Errorf("evalBreakingReleases(exempt) mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestComputeBreakingReleases(t *testing.T) {
+	ctx := t.Context()
+
+	// newPkgModule returns a module at modPath@ver whose package at suffix has
+	// documentation built from files. It does not insert the module.
+	newPkgModule := func(t *testing.T, modPath, ver, suffix string, files map[string]string) *internal.Module {
+		t.Helper()
+		mod := sample.Module(modPath, ver, suffix)
+		docPkg := parseTestPackage(t, files)
+		encoded, err := docPkg.Encode(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pkgPath := modPath + "/" + suffix
+		if suffix == "" {
+			pkgPath = modPath
+		}
+		for _, u := range mod.Units {
+			if u.Path == pkgPath {
+				u.Documentation = []*internal.Documentation{{
+					GOOS:   internal.All,
+					GOARCH: internal.All,
+					Source: encoded,
+				}}
+			}
+		}
+		return mod
+	}
+	// insertPkg inserts a module at modPath@ver whose package at suffix has
+	// the single source file src.
+	insertPkg := func(t *testing.T, fds *fakedatasource.FakeDataSource, modPath, ver, suffix, src string) *internal.Module {
+		t.Helper()
+		mod := newPkgModule(t, modPath, ver, suffix, map[string]string{"p.go": src})
+		fds.MustInsertModule(t, mod)
+		return mod
+	}
+	// insertPkgNoGoMod is like insertPkg, but the module version has no go.mod file.
+	insertPkgNoGoMod := func(t *testing.T, fds *fakedatasource.FakeDataSource, modPath, ver, suffix, src string) *internal.Module {
+		t.Helper()
+		mod := newPkgModule(t, modPath, ver, suffix, map[string]string{"p.go": src})
+		mod.HasGoMod = false
+		fds.MustInsertModule(t, mod)
+		return mod
+	}
+	// insertRetractedPkg is like insertPkg, but the module version is retracted.
+	insertRetractedPkg := func(t *testing.T, fds *fakedatasource.FakeDataSource, modPath, ver, suffix, src string) *internal.Module {
+		t.Helper()
+		mod := newPkgModule(t, modPath, ver, suffix, map[string]string{"p.go": src})
+		mod.Retracted = true
+		fds.MustInsertModule(t, mod)
+		return mod
+	}
+
+	t.Run("not applicable", func(t *testing.T) {
+		fds := fakedatasource.New()
+		mod := sample.Module("m.com", "v1.0.0", "p")
+		fds.MustInsertModule(t, mod)
+		for _, tc := range []struct {
+			name string
+			um   *internal.UnitMeta
+		}{
+			{"directory", &internal.UnitMeta{Path: "m.com", Name: "", ModuleInfo: mod.ModuleInfo}},
+			{"command", &internal.UnitMeta{Path: "m.com/cmd", Name: "main", ModuleInfo: mod.ModuleInfo}},
+			{"internal mid", &internal.UnitMeta{Path: "m.com/internal/p", Name: "p", ModuleInfo: mod.ModuleInfo}},
+			{"internal leaf", &internal.UnitMeta{Path: "m.com/p/internal", Name: "internal", ModuleInfo: mod.ModuleInfo}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := computeBreakingReleases(ctx, fds, tc.um, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != (breakingReleases{breaking: 0, releases: -1}) {
+					t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: -1})
+				}
+			})
+		}
+	})
+
+	t.Run("ignores v0 prerelease and pseudo versions", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v0.1.0", "p", "package p\nfunc Removed() {}\n")
+		insertPkg(t, fds, "m.com", "v0.2.0", "p", "package p\n")
+		insertPkg(t, fds, "m.com", "v1.0.0-alpha.1", "p", "package p\nfunc Alpha() {}\n")
+		insertPkg(t, fds, "m.com", "v0.0.0-20260101120000-abcdef123456", "p", "package p\nfunc Pseudo() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Stable() {}\n")
+
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 0, releases: 0}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 0})
+		}
+	})
+
+	t.Run("counts only breaking changes", func(t *testing.T) {
+		fds := fakedatasource.New()
+		// v1.0.0 -> v1.1.0:
+		//   Break1 removed (breaking)
+		//   Break2 signature changed (breaking)
+		//   CallCompat adds variadic param (call-compatible, ignored)
+		//   ExemptSym has implementation detail comment (exempt, ignored)
+		//   XXX_Proto protobuf symbol (exempt, ignored)
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", `package p
+func Break1() {}
+func Break2(int) {}
+func CallCompat(int) {}
+// ExemptSym is an implementation detail.
+func ExemptSym(int) {}
+var XXX_Proto int
+`)
+		insertPkg(t, fds, "m.com", "v1.1.0", "p", `package p
+func Break2(string) {}
+func CallCompat(int, ...string) {}
+func ExemptSym(string) {}
+var XXX_Proto string
+func Added() {}
+`)
+		// v1.1.0 -> v1.2.0:
+		//   Added removed (breaking)
+		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", `package p
+func Break2(string) {}
+func CallCompat(int, ...string) {}
+func ExemptSym(string) {}
+var XXX_Proto string
+`)
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 2, releases: 2}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 2, releases: 2})
+		}
+
+		// Verify end-to-end eval via fetchEvalsDetails (also exercising currentDocPkg reuse).
+		// Both releases break => score 1.
+		details, err := fetchEvalsDetails(ctx, fds, um)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotEval := details.Evals[len(details.Evals)-1]
+		wantEval := eval{Type: breakingReleasesEval, Score: 1, Value: "2 of 2"}
+		if diff := cmp.Diff(wantEval, gotEval, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
+			t.Errorf("breaking eval mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("currentDocPkg is used for the current version", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc A() {}\n")
+		// The stored documentation for v1.1.0 is compatible with v1.0.0, but
+		// the documentation passed as currentDocPkg is not.
+		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\nfunc A() {}\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		current := parseTestPackage(t, map[string]string{"p.go": "package p\n"})
+		got, err := computeBreakingReleases(ctx, fds, um, current)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 1, releases: 1}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 1, releases: 1})
+		}
+	})
+
+	t.Run("main package in earlier version", func(t *testing.T) {
+		fds := fakedatasource.New()
+		// v1.0.0 was a command. Its test file, which isMainPackage must skip,
+		// is in a different package.
+		fds.MustInsertModule(t, newPkgModule(t, "m.com", "v1.0.0", "p", map[string]string{
+			"main.go":      "package main\nfunc main() {}\n",
+			"main_test.go": "package main_test\n",
+		}))
+		insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\nfunc A() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// v1.0.0 -> v1.1.0 is not compared; v1.1.0 -> v1.2.0 removes A.
+		if got != (breakingReleases{breaking: 1, releases: 1}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 1, releases: 1})
+		}
+	})
+
+	t.Run("undecodable documentation is skipped", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc A() {}\n")
+		garbage := newPkgModule(t, "m.com", "v1.1.0", "p", map[string]string{"p.go": "package p\n"})
+		for _, u := range garbage.Units {
+			if u.Path == "m.com/p" {
+				u.Documentation[0].Source = []byte("not an encoded package")
+			}
+		}
+		fds.MustInsertModule(t, garbage)
+		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// v1.1.0 is treated like a version without documentation, so
+		// neither transition around it is compared.
+		if got != (breakingReleases{breaking: 0, releases: 0}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 0})
+		}
+	})
+
+	t.Run("datasource error is unavailable", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc A() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		ds := failingUnitDataSource{DataSource: fds, version: "v1.0.0"}
+		if _, err := computeBreakingReleases(ctx, ds, um, nil); err == nil {
+			t.Error("computeBreakingReleases succeeded, want error")
+		}
+		// fetchEvalsDetails degrades the eval instead of failing.
+		details, err := fetchEvalsDetails(ctx, ds, um)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotEval := details.Evals[len(details.Evals)-1]
+		wantEval := eval{Type: breakingReleasesEval, Score: 0, Value: "unavailable"}
+		if diff := cmp.Diff(wantEval, gotEval, cmp.AllowUnexported(eval{}, evalType{})); diff != "" {
+			t.Errorf("breaking eval mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("exempt package", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "// Package p is experimental.\npackage p\nfunc Gone() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "// Package p is experimental.\npackage p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{exempt: true}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{exempt: true})
+		}
+	})
+
+	t.Run("exemption of earlier version ignored", func(t *testing.T) {
+		fds := fakedatasource.New()
+		modOld := insertPkg(t, fds, "m.com", "v1.0.0", "p", "// Package p is experimental.\npackage p\nfunc Gone() {}\n")
+		modLatest := insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\n")
+		// Viewing either the latest version or the older exempt version checks
+		// exemption against the latest breakable version (v1.1.0).
+		for _, mod := range []*internal.Module{modLatest, modOld} {
+			um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+			got, err := computeBreakingReleases(ctx, fds, um, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The old version's package is exempt, so its removed symbol is not a
+			// breaking change, but the package is scored normally because v1.1.0
+			// is not exempt.
+			if got != (breakingReleases{breaking: 0, releases: 1}) {
+				t.Errorf("um.Version=%s: got %+v, want %+v", mod.Version, got, breakingReleases{breaking: 0, releases: 1})
+			}
+		}
+	})
+
+	t.Run("exemption checked on latest version when viewing older version", func(t *testing.T) {
+		fds := fakedatasource.New()
+		modOld := insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Gone() {}\n")
+		insertPkg(t, fds, "m.com", "v1.1.0", "p", "// Package p is experimental.\npackage p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: modOld.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{exempt: true}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{exempt: true})
+		}
+	})
+
+	t.Run("private path exempt", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "private/p", "package p\nfunc Gone() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v1.1.0", "private/p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/private/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{exempt: true}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{exempt: true})
+		}
+	})
+
+	t.Run("internalize not treated as internal", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "internalize", "package internalize\nfunc Gone() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v1.1.0", "internalize", "package internalize\n")
+		um := &internal.UnitMeta{Path: "m.com/internalize", Name: "internalize", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 1, releases: 1}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 1, releases: 1})
+		}
+	})
+
+	t.Run("ignores different major version module", func(t *testing.T) {
+		fds := fakedatasource.New()
+		modV1 := insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Keep() {}\n")
+		insertPkg(t, fds, "m.com/v2", "v2.0.0", "p", "package p\nfunc OnlyV2() {}\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: modV1.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 0, releases: 0}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 0})
+		}
+	})
+
+	t.Run("skips cross-major incompatible transition", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc A() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v2.0.0+incompatible", "p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 0, releases: 0}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 0})
+		}
+	})
+
+	t.Run("compares incompatible versions within same major", func(t *testing.T) {
+		fds := fakedatasource.New()
+		// The module has not adopted go.mod, so the +incompatible versions
+		// are live.
+		insertPkgNoGoMod(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc V1A() {}\n")
+		insertPkgNoGoMod(t, fds, "m.com", "v1.1.0", "p", "package p\nfunc V1B() {}\n")
+		insertPkgNoGoMod(t, fds, "m.com", "v2.0.0+incompatible", "p", "package p\nfunc V2A() {}\n")
+		insertPkgNoGoMod(t, fds, "m.com", "v2.1.0+incompatible", "p", "package p\nfunc V2B() {}\n")
+		mod := insertPkgNoGoMod(t, fds, "m.com", "v3.0.0+incompatible", "p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Compares v1.0.0->v1.1.0 (V1A removed) and v2.0.0+incompatible->v2.1.0+incompatible (V2A removed).
+		// Skips v1.1.0->v2.0.0+incompatible and v2.1.0+incompatible->v3.0.0+incompatible.
+		if got != (breakingReleases{breaking: 2, releases: 2}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 2, releases: 2})
+		}
+	})
+
+	t.Run("ignores incompatible versions after go.mod adoption", func(t *testing.T) {
+		fds := fakedatasource.New()
+		// Pre-module tags, indexed as +incompatible and never retracted.
+		insertPkgNoGoMod(t, fds, "m.com", "v2.0.0+incompatible", "p", "package p\nfunc V2A() {}\n")
+		insertPkgNoGoMod(t, fds, "m.com", "v2.1.0+incompatible", "p", "package p\n")
+		// The module then adopted go.mod at v1, so the +incompatible versions
+		// are superseded even though they sort later.
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Keep() {}\n")
+		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\nfunc Keep() {}\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Only v1.0.0 -> v1.1.0 is compared; the breaking v2 transition is ignored.
+		if got != (breakingReleases{breaking: 0, releases: 1}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 1})
+		}
+	})
+
+	t.Run("ignores all retracted v1 and incompatible versions", func(t *testing.T) {
+		fds := fakedatasource.New()
+		modV0 := insertPkg(t, fds, "m.com", "v0.37.2", "p", "package p\nfunc Live() {}\n")
+		insertRetractedPkg(t, fds, "m.com", "v1.4.0", "p", "package p\nfunc A() {}\n")
+		insertRetractedPkg(t, fds, "m.com", "v1.5.0", "p", "package p\n")
+		insertRetractedPkg(t, fds, "m.com", "v2.0.0+incompatible", "p", "package p\nfunc B() {}\n")
+		insertRetractedPkg(t, fds, "m.com", "v2.1.0+incompatible", "p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: modV0.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 0, releases: 0}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 0})
+		}
+	})
+
+	t.Run("skips retracted middle version", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Keep() {}\n")
+		insertRetractedPkg(t, fds, "m.com", "v1.1.0", "p", "package p\n")
+		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\nfunc Keep() {}\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 0, releases: 1}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 1})
+		}
+	})
+
+	t.Run("limits to last 11 breakable versions", func(t *testing.T) {
+		fds := fakedatasource.New()
+		var latest *internal.Module
+		// 12 versions: v1.0.0 .. v1.11.0.
+		// Each version defines only F<i>, replacing F<i-1>, so every release
+		// breaks. Without the limit there would be 11 releases compared.
+		for i := range 12 {
+			ver := fmt.Sprintf("v1.%d.0", i)
+			src := fmt.Sprintf("package p\nfunc F%d() {}\n", i)
+			latest = insertPkg(t, fds, "m.com", ver, "p", src)
+		}
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: latest.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Last 11 versions are v1.1.0 .. v1.11.0 (10 pairs, each breaking).
+		if got != (breakingReleases{breaking: 10, releases: 10}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 10, releases: 10})
+		}
+	})
+
+	t.Run("missing documentation in middle version", func(t *testing.T) {
+		fds := fakedatasource.New()
+		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc A() {}\n")
+		noDoc := sample.Module("m.com", "v1.1.0", "p")
+		for _, u := range noDoc.Units {
+			if u.Path == "m.com/p" {
+				u.Documentation = nil
+			}
+		}
+		fds.MustInsertModule(t, noDoc)
+		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != (breakingReleases{breaking: 0, releases: 0}) {
+			t.Errorf("got %+v, want %+v", got, breakingReleases{breaking: 0, releases: 0})
+		}
+	})
 }
 
 func TestEvalDocCoverage(t *testing.T) {
@@ -793,6 +1320,19 @@ func readTxtar(t *testing.T, txtarName string) map[string]string {
 		files[f.Name] = string(f.Data)
 	}
 	return files
+}
+
+// failingUnitDataSource is a DataSource whose GetUnit fails for one version.
+type failingUnitDataSource struct {
+	internal.DataSource
+	version string
+}
+
+func (ds failingUnitDataSource) GetUnit(ctx context.Context, um *internal.UnitMeta, fields internal.FieldSet, bc internal.BuildContext) (*internal.Unit, error) {
+	if um.Version == ds.version {
+		return nil, errors.New("datasource failure")
+	}
+	return ds.DataSource.GetUnit(ctx, um, fields, bc)
 }
 
 // parseTestPackage creates a godoc.Package with the given files. It removes the
