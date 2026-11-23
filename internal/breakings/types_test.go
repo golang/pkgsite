@@ -37,6 +37,20 @@ func parseType(t *testing.T, src string) syntaxType {
 	}
 }
 
+// maxChange returns the maximal change between two syntaxTypes.
+func maxChange(old, new syntaxType) ChangeKind {
+	res := ChangeOther
+	for _, kind := range old.changes(new, nil) {
+		if kind == ChangeBreaking {
+			return ChangeBreaking
+		}
+		if kind == ChangeCallCompatible {
+			res = ChangeCallCompatible
+		}
+	}
+	return res
+}
+
 func typeStrings(ts []syntaxType) []string {
 	if len(ts) == 0 {
 		return nil
@@ -44,20 +58,6 @@ func typeStrings(ts []syntaxType) []string {
 	res := make([]string, len(ts))
 	for i, t := range ts {
 		res[i] = t.String()
-	}
-	return res
-}
-
-// maxChange returns the maximal change between two syntaxTypes.
-func maxChange(old, new syntaxType) ChangeKind {
-	res := ChangeOther
-	for _, kind := range old.changes(new) {
-		if kind == ChangeBreaking {
-			return ChangeBreaking
-		}
-		if kind == ChangeCallCompatible {
-			res = ChangeCallCompatible
-		}
 	}
 	return res
 }
@@ -191,10 +191,10 @@ func TestFuncType(t *testing.T) {
 		ft2 := newFuncType(parseFuncType("func g(x, y int) bool"), buildCtx{})
 		ft3 := newFuncType(parseFuncType("func h(x int, y string) bool"), buildCtx{})
 
-		if !ft1.equal(ft2) {
+		if !ft1.equal(ft2, nil) {
 			t.Errorf("expected ft1 (%+v) and ft2 (%+v) to be equal", ft1, ft2)
 		}
-		if ft1.equal(ft3) {
+		if ft1.equal(ft3, nil) {
 			t.Errorf("expected ft1 (%+v) and ft3 (%+v) to NOT be equal", ft1, ft3)
 		}
 
@@ -204,13 +204,13 @@ func TestFuncType(t *testing.T) {
 			params:     ft1.params,
 			results:    ft1.results,
 		}
-		if ft1.equal(ftDiffTypeParams) {
+		if ft1.equal(ftDiffTypeParams, nil) {
 			t.Errorf("expected ft1 (%+v) and ftDiffTypeParams (%+v) to NOT be equal", ft1, ftDiffTypeParams)
 		}
 
 		// non-*funcType should return false
 		st := newType(ast.NewIdent("int"), buildCtx{})
-		if ft1.equal(st) {
+		if ft1.equal(st, nil) {
 			t.Errorf("expected ft1.equal(typeName) to be false")
 		}
 	})
@@ -311,13 +311,13 @@ func TestUnknownType(t *testing.T) {
 		newType(nil, buildCtx{}),
 	}
 	for _, o := range others {
-		if !typesEqual(unknown, o) || !typesEqual(o, unknown) {
+		if !typesEqual(unknown, o, nil) || !typesEqual(o, unknown, nil) {
 			t.Errorf("typesEqual(?, %s) = false, want true", o)
 		}
-		for k, c := range typeChanges(unknown, o) {
+		for k, c := range typeChanges(unknown, o, nil) {
 			t.Errorf("typeChanges(?, %s) yielded %q: %v, want none", o, k, c)
 		}
-		for k, c := range typeChanges(o, unknown) {
+		for k, c := range typeChanges(o, unknown, nil) {
 			t.Errorf("typeChanges(%s, ?) yielded %q: %v, want none", o, k, c)
 		}
 	}
@@ -325,11 +325,11 @@ func TestUnknownType(t *testing.T) {
 	str := &typeName{kind: nameUniverse, name: "string"}
 	a := &mapType{key: str, elem: unknown}
 	b := parseType(t, "map[string]int")
-	if !typesEqual(a, b) {
+	if !typesEqual(a, b, nil) {
 		t.Errorf("typesEqual(%s, %s) = false, want true", a, b)
 	}
 	c := parseType(t, "map[int]int")
-	if typesEqual(a, c) {
+	if typesEqual(a, c, nil) {
 		t.Errorf("typesEqual(%s, %s) = true, want false", a, c)
 	}
 }
@@ -416,10 +416,10 @@ func TestTypesEqual(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := parseType(t, tc.a)
 			b := parseType(t, tc.b)
-			if got := typesEqual(a, b); got != tc.want {
+			if got := typesEqual(a, b, nil); got != tc.want {
 				t.Errorf("typesEqual(%s, %s) = %t, want %t", tc.a, tc.b, got, tc.want)
 			}
-			if got := typesEqual(b, a); got != tc.want {
+			if got := typesEqual(b, a, nil); got != tc.want {
 				t.Errorf("typesEqual(%s, %s) = %t, want %t (symmetry)", tc.b, tc.a, got, tc.want)
 			}
 		})
@@ -432,15 +432,15 @@ func TestTypesEqual(t *testing.T) {
 		}
 		a := parseType(t, same[0])
 		b := parseType(t, same[1])
-		if !typesEqual(a, b) {
+		if !typesEqual(a, b, nil) {
 			t.Errorf("typesEqual(%q, %q) = false, want true", same[0], same[1])
 		}
 		c := parseType(t, "func h[T any, U any](x T, y U) U")
-		if typesEqual(a, c) {
+		if typesEqual(a, c, nil) {
 			t.Errorf("typesEqual(%q, %q) = true, want false", same[0], "func h[T any, U any](x T, y U) U")
 		}
 		d := parseType(t, "func k[T comparable](x T) T")
-		if typesEqual(a, d) {
+		if typesEqual(a, d, nil) {
 			t.Errorf("typesEqual(%q, %q) = true, want false (constraint)", same[0], "func k[T comparable](x T) T")
 		}
 	})
@@ -465,7 +465,7 @@ func TestSymbolSetChange(t *testing.T) {
 		"ChangedCompatible": ChangeCallCompatible,
 	}
 
-	got := maps.Collect(oldSet.changes(newSet))
+	got := maps.Collect(oldSet.changes(newSet, nil))
 	if !maps.Equal(got, want) {
 		t.Errorf("oldSet.changes(newSet) = %v, want %v", got, want)
 	}
@@ -542,7 +542,7 @@ func TestInterfaceType(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := maps.Collect(tc.old.changes(tc.new))
+			got := maps.Collect(tc.old.changes(tc.new, nil))
 			if !maps.Equal(got, tc.want) {
 				t.Errorf("%s: changes = %v, want %v", tc.name, got, tc.want)
 			}
@@ -552,7 +552,7 @@ func TestInterfaceType(t *testing.T) {
 	t.Run("non-*interfaceType returns changeBreaking", func(t *testing.T) {
 		it := parseType(t, "interface{ M() }")
 		st := newType(ast.NewIdent("int"), buildCtx{})
-		got := maps.Collect(it.changes(st))
+		got := maps.Collect(it.changes(st, nil))
 		want := map[string]ChangeKind{"": ChangeBreaking}
 		if !maps.Equal(got, want) {
 			t.Errorf("changes(it, typeName) = %v, want %v", got, want)
@@ -844,7 +844,7 @@ func TestStructTypeChange(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := maps.Collect(parseType(t, tc.old).changes(parseType(t, tc.new)))
+			got := maps.Collect(parseType(t, tc.old).changes(parseType(t, tc.new), nil))
 			if !maps.Equal(got, tc.want) {
 				t.Errorf("%s: changes = %v, want %v", tc.name, got, tc.want)
 			}
@@ -913,7 +913,7 @@ type S struct { E1; E2 }
 			t.Run(tc.name, func(t *testing.T) {
 				oldST := parseStructType(t, tc.old, "S")
 				newST := parseStructType(t, tc.new, "S")
-				got := maps.Collect(oldST.changes(newST))
+				got := maps.Collect(oldST.changes(newST, nil))
 				if !maps.Equal(got, tc.want) {
 					t.Errorf("%s: changes = %v, want %v", tc.name, got, tc.want)
 				}
@@ -1250,7 +1250,7 @@ func (t T) unexportedMethod() {}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := map[string]ChangeKind{}
-			for k, v := range tc.old.changes(tc.new) {
+			for k, v := range tc.old.changes(tc.new, nil) {
 				if prev, dup := got[k]; dup {
 					t.Errorf("%s: duplicate change for %q (%v, then %v)", tc.name, k, prev, v)
 				}

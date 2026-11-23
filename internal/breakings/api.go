@@ -15,20 +15,57 @@ import (
 	"go/printer"
 	"go/token"
 	"iter"
-	"reflect"
 	"slices"
 	"strings"
 
 	"golang.org/x/pkgsite/internal/godoc"
-	"golang.org/x/tools/go/ast/astutil"
 )
+
+// aliasInfo records a top-level type alias declaration for expanding type
+// names without retaining AST nodes.
+type aliasInfo struct {
+	exported   bool
+	typeParams []syntaxType
+	target     syntaxType
+}
 
 // An API contains the exported symbols for a package.
 type API struct {
-	packagePath string
-	packageDoc  string
-	version     string
-	symbols     *symbolSet
+	packagePath     string
+	packageDoc      string
+	version         string
+	symbols         *symbolSet
+	aliases         map[string]aliasInfo  // all top-level type aliases, exported and unexported
+	unexportedNamed map[string]*namedType // unexported defined types targeted by an exported alias
+}
+
+// isExportedNamed reports whether name is an exported, named type in a.
+func (a *API) isExportedNamed(name string) bool {
+	if a == nil || a.symbols == nil || !ast.IsExported(name) {
+		return false
+	}
+	sym := a.symbols.symbols[name]
+	if sym == nil {
+		return false
+	}
+	_, ok := sym.stype.(*namedType)
+	return ok
+}
+
+// namedTypeFor returns the *namedType for a top-level defined type (exported, or
+// unexported when targeted by an exported alias), or nil if not found.
+func (a *API) namedTypeFor(name string) *namedType {
+	if a == nil {
+		return nil
+	}
+	if a.symbols != nil {
+		if sym := a.symbols.symbols[name]; sym != nil {
+			if nt, ok := sym.stype.(*namedType); ok {
+				return nt
+			}
+		}
+	}
+	return a.unexportedNamed[name]
 }
 
 // NewAPIFromPackage constructs an API from a [godoc.Package].
@@ -47,12 +84,36 @@ func NewAPIFromPackage(packagePath, version string, pkg *godoc.Package) (*API, e
 }
 
 // NewAPI constructs an API from the AST of a package.
+// It does not mutate or retain the input AST nodes.
 func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
-	files = cloneFiles(files)
 	defs, err := newDefs(files)
 	if err != nil {
 		return nil, err
 	}
+
+	// Build a table of all top-level type aliases (exported and unexported) so
+	// comparisons can expand aliases without AST nodes.
+	aliases := map[string]aliasInfo{}
+	for name, spec := range defs.types {
+		if spec.Assign.IsValid() {
+			at := newAliasType(spec, defs)
+			aliases[name] = aliasInfo{
+				exported:   spec.Name.IsExported(),
+				typeParams: at.typeParams,
+				target:     at.target,
+			}
+		}
+	}
+	// Cyclic aliases are invalid Go. Nothing below would loop forever on them
+	// (resolveAliases is bounded and the defs lookups track visited names), but
+	// the results would be meaningless, so report an error now rather than
+	// silently producing them. This is also where the previous AST-based
+	// substitution reported the same condition.
+	if err := checkAliasCycles(aliases); err != nil {
+		return nil, err
+	}
+
+	// Collect package doc comments and all top-level exported symbols from each file.
 	syms := newSymbolSet()
 	var docComments []string
 	for _, file := range files {
@@ -74,11 +135,11 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 					for _, spec := range decl.Specs {
 						spec := spec.(*ast.ValueSpec)
 						doc := symbolDoc(decl.Doc, spec.Doc)
-						for i, name := range spec.Names {
+						for j, name := range spec.Names {
 							if name.IsExported() {
 								var val ast.Expr
-								if i < len(spec.Values) {
-									val = spec.Values[i]
+								if j < len(spec.Values) {
+									val = spec.Values[j]
 								}
 								syms.add(name.Name, doc, decl.Tok, newValueSpecType(decl.Tok, spec.Type, val, bctx))
 							}
@@ -101,12 +162,154 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 			}
 		}
 	}
-	return &API{
+
+	api := &API{
 		packagePath: packagePath,
 		packageDoc:  strings.Join(docComments, "\n\n"),
 		version:     version,
 		symbols:     syms,
-	}, nil
+		aliases:     aliases,
+	}
+
+	// Retain *namedType definitions for any unexported local type targeted by an
+	// exported alias so Changes can compare `type Old struct{...}` against
+	// `type old struct{...}; type Old = old` without keeping AST pointers.
+	for _, a := range aliases {
+		if !a.exported {
+			continue
+		}
+		u := resolveAliases(a.target, api)
+		name, ok := localDefinedTarget(u, len(a.typeParams))
+		if !ok || ast.IsExported(name) {
+			continue
+		}
+		if spec := defs.typeFor(name); spec != nil && !spec.Assign.IsValid() {
+			if api.unexportedNamed == nil {
+				api.unexportedNamed = map[string]*namedType{}
+			}
+			if _, exists := api.unexportedNamed[name]; !exists {
+				api.unexportedNamed[name] = newNamedType(spec, defs)
+			}
+		}
+	}
+
+	return api, nil
+}
+
+// checkAliasCycles reports an error if any type alias in aliases references
+// itself directly or indirectly (through other aliases). Defined (non-alias)
+// types break cycles as in Go.
+func checkAliasCycles(aliases map[string]aliasInfo) error {
+	if len(aliases) == 0 {
+		return nil
+	}
+	const (
+		unvisited = 0
+		visiting  = 1
+		visited   = 2
+	)
+	state := make(map[string]int, len(aliases))
+	var visit func(name string) bool
+	visit = func(name string) bool {
+		switch state[name] {
+		case visiting:
+			return true
+		case visited:
+			return false
+		}
+		a, ok := aliases[name]
+		if !ok {
+			return false
+		}
+		state[name] = visiting
+		hasCycle := false
+		for _, tp := range a.typeParams {
+			walkLocalNames(tp, func(localName string) {
+				if hasCycle {
+					return
+				}
+				if _, isAlias := aliases[localName]; isAlias && visit(localName) {
+					hasCycle = true
+				}
+			})
+		}
+		walkLocalNames(a.target, func(localName string) {
+			if hasCycle {
+				return
+			}
+			if _, isAlias := aliases[localName]; isAlias && visit(localName) {
+				hasCycle = true
+			}
+		})
+		state[name] = visited
+		return hasCycle
+	}
+	for name := range aliases {
+		if state[name] == unvisited && visit(name) {
+			return errors.New("alias cycle")
+		}
+	}
+	return nil
+}
+
+// walkLocalNames calls fn for every local typeName appearing anywhere inside t.
+// It is used by checkAliasCycles to find the aliases that an alias's target and
+// type parameter constraints refer to.
+func walkLocalNames(t syntaxType, fn func(string)) {
+	if t == nil {
+		return
+	}
+	switch x := t.(type) {
+	case *typeName:
+		if x.kind == nameLocal {
+			fn(x.name)
+		}
+	case *pointerType:
+		walkLocalNames(x.elem, fn)
+	case *sliceType:
+		walkLocalNames(x.elem, fn)
+	case *arrayType:
+		walkLocalNames(x.elem, fn)
+	case *mapType:
+		walkLocalNames(x.key, fn)
+		walkLocalNames(x.elem, fn)
+	case *chanType:
+		walkLocalNames(x.elem, fn)
+	case *ellipsisType:
+		walkLocalNames(x.elem, fn)
+	case *instanceType:
+		walkLocalNames(x.base, fn)
+		for _, a := range x.args {
+			walkLocalNames(a, fn)
+		}
+	case *approxType:
+		walkLocalNames(x.elem, fn)
+	case *unionType:
+		for _, tm := range x.terms {
+			walkLocalNames(tm, fn)
+		}
+	case *funcType:
+		for _, p := range x.typeParams {
+			walkLocalNames(p, fn)
+		}
+		for _, p := range x.params {
+			walkLocalNames(p, fn)
+		}
+		for _, r := range x.results {
+			walkLocalNames(r, fn)
+		}
+	case *structType:
+		for _, f := range x.fields {
+			walkLocalNames(f.typ, fn)
+		}
+	case *interfaceType:
+		for _, sig := range x.allMethods {
+			walkLocalNames(sig, fn)
+		}
+		for _, e := range x.embeds {
+			walkLocalNames(e, fn)
+		}
+	}
 }
 
 // newValueSpecType determines the syntaxType for a const or var spec.
@@ -188,8 +391,9 @@ func newValueSpecType(tok token.Token, typ, value ast.Expr, bctx buildCtx) synta
 // one of its fields or methods.
 func (old *API) Changes(newa *API) iter.Seq2[string, ChangeKind] {
 	return func(yield func(string, ChangeKind) bool) {
+		env := &changeEnv{old: old, new: newa}
 		seen := map[string]bool{}
-		for name, kind := range old.symbols.changes(newa.symbols) {
+		for name, kind := range old.symbols.changes(newa.symbols, env) {
 			if seen[name] {
 				continue
 			}
@@ -246,11 +450,11 @@ func (a *API) Definition(name string) string {
 		}
 	}
 
-	return memberDefinition(top, member, st)
+	return a.memberDefinition(top, member, st)
 }
 
-func memberDefinition(top, member string, st syntaxType) string {
-	switch t := st.(type) {
+func (a *API) memberDefinition(top, member string, st syntaxType) string {
+	switch t := resolveAliases(st, a).(type) {
 	case *namedType:
 		if mType := t.methods.stype(member); mType != nil {
 			recv := top
@@ -263,7 +467,7 @@ func memberDefinition(top, member string, st syntaxType) string {
 			return fmt.Sprintf("func (%s) %s %s", recv, member, mType.String())
 		}
 		if t.underlying != nil {
-			return memberDefinition(top, member, t.underlying)
+			return a.memberDefinition(top, member, t.underlying)
 		}
 
 	case *structType:
@@ -275,10 +479,10 @@ func memberDefinition(top, member string, st syntaxType) string {
 		}
 		if first, rest, ok := strings.Cut(member, "."); ok {
 			if fType := t.topLevelFields.stype(first); fType != nil {
-				return memberDefinition(top+"."+first, rest, fType)
+				return a.memberDefinition(top+"."+first, rest, fType)
 			}
 			if fType := t.selectableFields.stype(first); fType != nil {
-				return memberDefinition(top+"."+first, rest, fType)
+				return a.memberDefinition(top+"."+first, rest, fType)
 			}
 		}
 
@@ -292,10 +496,20 @@ func memberDefinition(top, member string, st syntaxType) string {
 		if member == t.unexportedMethod {
 			return fmt.Sprintf("%s.%s(...)", top, member)
 		}
+		// A method of an embedded interface defined in this package.
+		if ft, ok := t.flatten(a).methods[member].(*funcType); ok {
+			return fmt.Sprintf("%s.%s%s", top, member, ft.sigString())
+		}
 
 	case *aliasType:
 		if t.target != nil {
-			return memberDefinition(top, member, t.target)
+			u := resolveAliases(t.target, a)
+			if name, ok := localDefinedTarget(u, len(t.typeParams)); ok {
+				if nt := a.namedTypeFor(name); nt != nil {
+					return a.memberDefinition(top, member, nt)
+				}
+			}
+			return a.memberDefinition(top, member, u)
 		}
 	}
 	return ""
@@ -325,11 +539,11 @@ func (a *API) Doc(name string) string {
 	if sym.stype == nil {
 		return ""
 	}
-	return memberDoc(sym.stype, member)
+	return a.memberDoc(sym.stype, member)
 }
 
-func memberDoc(st syntaxType, member string) string {
-	switch t := st.(type) {
+func (a *API) memberDoc(st syntaxType, member string) string {
+	switch t := resolveAliases(st, a).(type) {
 	case *namedType:
 		if t.methods != nil {
 			if m := t.methods.symbols[member]; m != nil {
@@ -337,7 +551,7 @@ func memberDoc(st syntaxType, member string) string {
 			}
 		}
 		if t.underlying != nil {
-			return memberDoc(t.underlying, member)
+			return a.memberDoc(t.underlying, member)
 		}
 	case *structType:
 		if t.selectableFields == nil {
@@ -351,7 +565,7 @@ func memberDoc(st syntaxType, member string) string {
 		if !ok {
 			return f.doc
 		}
-		return memberDoc(f.stype, rest)
+		return a.memberDoc(f.stype, rest)
 	case *interfaceType:
 		if t.methods != nil {
 			if m := t.methods.symbols[member]; m != nil {
@@ -360,7 +574,13 @@ func memberDoc(st syntaxType, member string) string {
 		}
 	case *aliasType:
 		if t.target != nil {
-			return memberDoc(t.target, member)
+			u := resolveAliases(t.target, a)
+			if name, ok := localDefinedTarget(u, len(t.typeParams)); ok {
+				if nt := a.namedTypeFor(name); nt != nil {
+					return a.memberDoc(nt, member)
+				}
+			}
+			return a.memberDoc(u, member)
 		}
 	}
 	return ""
@@ -369,15 +589,17 @@ func memberDoc(st syntaxType, member string) string {
 // defs holds all the top-level type and method definitions in a package.
 type defs struct {
 	types   map[string]*ast.TypeSpec   // all top-level types by name
-	methods map[string][]*ast.FuncDecl // exported methods by type name
+	methods map[string][]*ast.FuncDecl // exported methods by resolved receiver type name
 }
 
 func newDefs(files []*ast.File) (*defs, error) {
-	aliases := map[string]ast.Expr{
-		"byte": &ast.Ident{Name: "uint8"},
-		"rune": &ast.Ident{Name: "int32"},
-		"any":  &ast.InterfaceType{Methods: &ast.FieldList{}},
+	d := &defs{
+		types:   map[string]*ast.TypeSpec{},
+		methods: map[string][]*ast.FuncDecl{},
 	}
+	// First pass: collect all top-level type declarations before scanning
+	// methods, so a method declared on a local type alias can be attached to its
+	// target defined type regardless of file order.
 	for _, file := range files {
 		for _, decl := range file.Decls {
 			gd, ok := decl.(*ast.GenDecl)
@@ -386,120 +608,93 @@ func newDefs(files []*ast.File) (*defs, error) {
 			}
 			for _, spec := range gd.Specs {
 				spec := spec.(*ast.TypeSpec)
-				if spec.Assign.IsValid() {
-					aliases[spec.Name.Name] = spec.Type
-				} else {
-					delete(aliases, spec.Name.Name)
-				}
+				d.types[spec.Name.Name] = spec
 			}
 		}
 	}
-
-	if err := substituteAliases(files, aliases); err != nil {
-		return nil, err
-	}
-
-	defs := &defs{
-		types:   map[string]*ast.TypeSpec{},
-		methods: map[string][]*ast.FuncDecl{},
-	}
+	// Second pass: collect exported methods keyed by their resolved base type.
 	for _, file := range files {
 		for _, decl := range file.Decls {
-			switch decl := decl.(type) {
-			case *ast.FuncDecl:
-				// We only want exported methods.
-				if decl.Recv != nil && decl.Name.IsExported() {
-					name, _ := baseTypeName(decl.Recv.List[0].Type)
-					if name == "" {
-						return nil, fmt.Errorf("bad receiver: %+v", decl.Recv)
-					}
-					defs.methods[name] = append(defs.methods[name], decl)
-				}
-			case *ast.GenDecl:
-				if decl.Tok != token.TYPE {
-					continue
-				}
-				for _, spec := range decl.Specs {
-					spec := spec.(*ast.TypeSpec)
-					defs.types[spec.Name.Name] = spec
-				}
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv == nil || !fn.Name.IsExported() {
+				continue
 			}
+			if len(fn.Recv.List) == 0 {
+				return nil, fmt.Errorf("bad receiver: %+v", fn.Recv)
+			}
+			name, hasSel := baseTypeName(fn.Recv.List[0].Type)
+			if name == "" || hasSel {
+				return nil, fmt.Errorf("bad receiver: %+v", fn.Recv)
+			}
+			target := d.resolveAliasName(name)
+			d.methods[target] = append(d.methods[target], fn)
 		}
 	}
-	return defs, nil
+	return d, nil
 }
 
-func cloneFiles(files []*ast.File) []*ast.File {
-	res := make([]*ast.File, len(files))
-	for i, f := range files {
-		res[i] = cloneNode(f)
+// resolveAliasName follows local non-pointer type aliases starting at name and
+// returns the terminal local type name (stopping at pointers, cross-package
+// aliases, or a cycle). The seen map only guards against infinite loops in
+// malformed inputs before checkAliasCycles performs full cycle detection across
+// all aliases (including those with no methods or compound types).
+func (d *defs) resolveAliasName(name string) string {
+	seen := map[string]bool{}
+	cur := name
+	for !seen[cur] {
+		seen[cur] = true
+		spec, ok := d.types[cur]
+		if !ok || !spec.Assign.IsValid() {
+			return cur
+		}
+		expr := ast.Unparen(spec.Type)
+		switch t := expr.(type) {
+		case *ast.IndexExpr:
+			expr = ast.Unparen(t.X)
+		case *ast.IndexListExpr:
+			expr = ast.Unparen(t.X)
+		}
+		id, ok := expr.(*ast.Ident)
+		if !ok {
+			return cur
+		}
+		cur = id.Name
 	}
-	return res
+	return cur
 }
 
-func substituteAliases(files []*ast.File, aliases map[string]ast.Expr) error {
-	if len(aliases) == 0 {
+// embeddedStruct resolves a local embedded field name (following local type
+// aliases, including pointer aliases) to its underlying *ast.StructType,
+// or nil if it does not refer to a local struct.
+func (d *defs) embeddedStruct(name string) *ast.StructType {
+	if d == nil {
 		return nil
 	}
-	// The alias dependency graph is a DAG (cycles are illegal in Go), so the
-	// maximum chain length is len(aliases). Each pass resolves at least one level
-	// of alias indirection, so at most len(aliases) passes are needed to resolve
-	// all aliases, plus one pass to detect that no further changes occurred.
-	// The bound also guarantees termination in case of malformed code with cycles.
-	for range len(aliases) + 1 {
-		changed := false
-		for _, file := range files {
-			astutil.Apply(file, func(c *astutil.Cursor) bool {
-				// Don't substitute identifiers that declare a name (such as the alias
-				// itself or function/variable/field names) or selector fields.
-				if isDeclarationOrSelectorName(c) {
-					return true
-				}
-				if id, ok := c.Node().(*ast.Ident); ok {
-					if target, ok := aliases[id.Name]; ok {
-						c.Replace(cloneNode(target))
-						changed = true
-						return false
-					}
-				}
-				return true
-			}, nil)
-		}
-		if !changed {
+	seen := map[string]bool{}
+	cur := name
+	for !seen[cur] {
+		seen[cur] = true
+		spec, ok := d.types[cur]
+		if !ok {
 			return nil
 		}
+		expr := ast.Unparen(spec.Type)
+		if st, ok := expr.(*ast.StructType); ok {
+			return st
+		}
+		if !spec.Assign.IsValid() {
+			return nil
+		}
+		next, hasSel := baseTypeName(expr)
+		if next == "" || hasSel {
+			return nil
+		}
+		cur = next
 	}
-	return errors.New("substituteAliases: alias cycle")
+	return nil
 }
 
-// isDeclarationOrSelectorName reports whether c points to an identifier that
-// declares a name (such as a type, function, variable, field, parameter,
-// import, package, or label) or is part of a selector expression (such as
-// pkg.Type), and therefore should not be replaced during alias substitution.
-func isDeclarationOrSelectorName(c *astutil.Cursor) bool {
-	switch c.Parent().(type) {
-	case *ast.TypeSpec:
-		return c.Name() == "Name"
-	case *ast.FuncDecl:
-		return c.Name() == "Name"
-	case *ast.ValueSpec:
-		return c.Name() == "Names"
-	case *ast.Field:
-		return c.Name() == "Names"
-	case *ast.SelectorExpr:
-		return true
-	case *ast.ImportSpec:
-		return c.Name() == "Name"
-	case *ast.File:
-		return c.Name() == "Name"
-	case *ast.BranchStmt, *ast.LabeledStmt:
-		return c.Name() == "Label"
-	}
-	return false
-}
-
-// typeFor returns the TypeSpec for the type with the given name,
-// or nil if there is none.
+// typeFor returns the TypeSpec for the type with the given name, or nil if none.
 func (d *defs) typeFor(name string) *ast.TypeSpec {
 	if d == nil {
 		return nil
@@ -547,63 +742,4 @@ func nodeString(node ast.Node) string {
 		return fmt.Sprintf("<ERROR:%s>", err)
 	}
 	return buf.String()
-}
-
-// cloneNode returns a deep copy of a Node.
-// It omits pointers to ast.{Scope,Object} variables.
-// Copied from golang.org/x/tools/internal/astutil.CloneNode.
-func cloneNode[T ast.Node](n T) T {
-	var clone func(x reflect.Value) reflect.Value
-	set := func(dst, src reflect.Value) {
-		src = clone(src)
-		if src.IsValid() {
-			dst.Set(src)
-		}
-	}
-	clone = func(x reflect.Value) reflect.Value {
-		switch x.Kind() {
-		case reflect.Pointer:
-			if x.IsNil() {
-				return x
-			}
-			// Skip fields of types potentially involved in cycles.
-			switch x.Interface().(type) {
-			//lint:ignore SA1019 ast.Object and ast.Scope are deprecated
-			case *ast.Object, *ast.Scope:
-				return reflect.Zero(x.Type())
-			}
-			y := reflect.New(x.Type().Elem())
-			set(y.Elem(), x.Elem())
-			return y
-
-		case reflect.Struct:
-			y := reflect.New(x.Type()).Elem()
-			for i := 0; i < x.Type().NumField(); i++ {
-				set(y.Field(i), x.Field(i))
-			}
-			return y
-
-		case reflect.Slice:
-			if x.IsNil() {
-				return x
-			}
-			y := reflect.MakeSlice(x.Type(), x.Len(), x.Cap())
-			for i := 0; i < x.Len(); i++ {
-				set(y.Index(i), x.Index(i))
-			}
-			return y
-
-		case reflect.Interface:
-			y := reflect.New(x.Type()).Elem()
-			set(y, x.Elem())
-			return y
-
-		case reflect.Array, reflect.Chan, reflect.Func, reflect.Map, reflect.UnsafePointer:
-			panic(x) // unreachable in AST
-
-		default:
-			return x // bool, string, number
-		}
-	}
-	return clone(reflect.ValueOf(n)).Interface().(T)
 }
