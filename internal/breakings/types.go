@@ -39,10 +39,11 @@ func (c ChangeKind) String() string {
 	}
 }
 
-// buildCtx holds the context needed when turning an ast.Expr into a syntaxType.
+// buildCtx holds the per-file context needed when turning an ast.Expr into a syntaxType.
 type buildCtx struct {
 	defs       *defs
-	typeParams map[string]int // in-scope type parameter name -> index (#N)
+	imports    map[string]string // file-local import identifier -> import path
+	typeParams map[string]int    // in-scope type parameter name -> index (#N)
 }
 
 func (c buildCtx) withTypeParams(tpm map[string]int) buildCtx {
@@ -134,20 +135,20 @@ func newType(e ast.Expr, bctx buildCtx) syntaxType {
 		return &typeName{kind: nameLocal, name: e.Name}
 	case *ast.SelectorExpr:
 		if id, ok := ast.Unparen(e.X).(*ast.Ident); ok {
-			return &typeName{kind: nameExternal, pkg: id.Name, name: e.Sel.Name}
+			pkg := id.Name
+			if p, ok := bctx.imports[id.Name]; ok {
+				pkg = p
+			}
+			return &typeName{kind: nameExternal, pkg: pkg, name: e.Sel.Name}
 		}
-		return &unknownType{text: nodeString(e)}
+		return &unknownType{text: exprString(e, bctx.imports)}
 	case *ast.StarExpr:
 		return &pointerType{elem: newType(e.X, bctx)}
 	case *ast.ArrayType:
 		if e.Len == nil {
 			return &sliceType{elem: newType(e.Elt, bctx)}
 		}
-		lenStr := nodeString(ast.Unparen(e.Len))
-		if el, ok := ast.Unparen(e.Len).(*ast.Ellipsis); ok && el.Elt == nil {
-			lenStr = "..."
-		}
-		return &arrayType{length: lenStr, elem: newType(e.Elt, bctx)}
+		return &arrayType{length: exprString(ast.Unparen(e.Len), bctx.imports), elem: newType(e.Elt, bctx)}
 	case *ast.MapType:
 		return &mapType{key: newType(e.Key, bctx), elem: newType(e.Value, bctx)}
 	case *ast.ChanType:
@@ -169,14 +170,14 @@ func newType(e ast.Expr, bctx buildCtx) syntaxType {
 		if e.Op == token.TILDE {
 			return &approxType{elem: newType(e.X, bctx)}
 		}
-		return &unknownType{text: nodeString(e)}
+		return &unknownType{text: exprString(e, bctx.imports)}
 	case *ast.BinaryExpr:
 		if e.Op == token.OR {
 			var terms []syntaxType
 			appendUnionTerms(e, bctx, &terms)
 			return &unionType{terms: terms}
 		}
-		return &unknownType{text: nodeString(e)}
+		return &unknownType{text: exprString(e, bctx.imports)}
 	case *ast.FuncType:
 		return newFuncType(e, bctx)
 	case *ast.InterfaceType:
@@ -184,7 +185,7 @@ func newType(e ast.Expr, bctx buildCtx) syntaxType {
 	case *ast.StructType:
 		return newStructType(e, bctx)
 	default:
-		return &unknownType{text: nodeString(e)}
+		return &unknownType{text: exprString(e, bctx.imports)}
 	}
 }
 
@@ -1373,7 +1374,7 @@ func newStructType(st *ast.StructType, bctx buildCtx) *structType {
 	// This algorithm is the clearest one I can think of, but not the most efficient.
 	// That's OK: structs rarely have lots of embedding.
 	if st != nil && st.Fields != nil {
-		fields := appendExportedFields(st, bctx.defs, 0, nil, map[*ast.StructType]bool{st: true})
+		fields := appendExportedFields(st, bctx.defs, bctx.imports, 0, nil, map[*ast.StructType]bool{st: true})
 		// Sort by depth and name.
 		slices.SortFunc(fields, func(f1, f2 *field) int {
 			if f1.depth != f2.depth {
@@ -1399,12 +1400,13 @@ func newStructType(st *ast.StructType, bctx buildCtx) *structType {
 			// We haven't seen this name before and it's not a duplicate, so it's a selectable field.
 			// Top-level fields reuse the types built above (which may reference the
 			// enclosing struct's type parameters); promoted fields from embedded
-			// structs are built without those type parameters.
+			// structs are built with their own file's imports and without those
+			// type parameters.
 			var stype syntaxType
 			if f.depth == 0 {
 				stype = topTypes[f.name]
 			} else {
-				stype = newType(f.typeExpr, buildCtx{defs: bctx.defs})
+				stype = newType(f.typeExpr, buildCtx{defs: bctx.defs, imports: f.imports})
 			}
 			selFields.add(f.name, f.doc, token.ILLEGAL, stype)
 			if f.depth == 0 {
@@ -1423,26 +1425,27 @@ type field struct {
 	name     string
 	doc      string
 	typeExpr ast.Expr
+	imports  map[string]string
 	depth    int
 }
 
 // appendExportedFields appends all the exported fields of st to fields.
 // It descends into embedded structs, preserving each embedded alias's written
 // field name while following local alias chains to locate promoted fields.
-func appendExportedFields(st *ast.StructType, defs *defs, depth int, fields []*field, seen map[*ast.StructType]bool) []*field {
+func appendExportedFields(st *ast.StructType, defs *defs, imports map[string]string, depth int, fields []*field, seen map[*ast.StructType]bool) []*field {
 	for _, f := range st.Fields.List {
 		doc := cleanDoc(f.Doc)
 		if len(f.Names) == 0 { // embedded field
 			name, hasSel := baseTypeName(f.Type)
 			if ast.IsExported(name) {
-				fields = append(fields, &field{name, doc, f.Type, depth})
+				fields = append(fields, &field{name, doc, f.Type, imports, depth})
 			}
 			// Exported or not, an embedded local struct's exported fields may be visible.
 			if !hasSel {
-				if embeddedSt := defs.embeddedStruct(name); embeddedSt != nil {
+				if embeddedSt, embImports := defs.embeddedStruct(name); embeddedSt != nil {
 					if !seen[embeddedSt] {
 						seen[embeddedSt] = true
-						fields = appendExportedFields(embeddedSt, defs, depth+1, fields, seen)
+						fields = appendExportedFields(embeddedSt, defs, embImports, depth+1, fields, seen)
 						delete(seen, embeddedSt)
 					}
 				}
@@ -1450,7 +1453,7 @@ func appendExportedFields(st *ast.StructType, defs *defs, depth int, fields []*f
 		} else {
 			for _, name := range f.Names {
 				if name.IsExported() {
-					fields = append(fields, &field{name.Name, doc, f.Type, depth})
+					fields = append(fields, &field{name.Name, doc, f.Type, imports, depth})
 				}
 			}
 		}
@@ -1593,21 +1596,22 @@ type namedType struct {
 	valueMethodNames map[string]bool // names of methods with value receiver
 }
 
-// newNamedType constructs a namedType from an ast.TypeSpec.
-func newNamedType(ts *ast.TypeSpec, defs *defs) *namedType {
+// newNamedType constructs a namedType from an ast.TypeSpec and its file imports.
+func newNamedType(ts *ast.TypeSpec, imports map[string]string, defs *defs) *namedType {
 	name := ts.Name.Name
 	methods := newSymbolSet()
 	valueMethodNames := map[string]bool{}
-	for _, m := range defs.methodsFor(name) {
-		methods.add(m.Name.Name, cleanDoc(m.Doc), token.ILLEGAL, newMethodType(m, defs))
-		if isPointerReceiver(m.Recv) {
-			delete(valueMethodNames, m.Name.Name)
+	for _, md := range defs.methodsFor(name) {
+		methods.add(md.decl.Name.Name, cleanDoc(md.decl.Doc), token.ILLEGAL, newMethodType(md, defs))
+		if isPointerReceiver(md.decl.Recv) {
+			delete(valueMethodNames, md.decl.Name.Name)
 		} else {
-			valueMethodNames[m.Name.Name] = true
+			valueMethodNames[md.decl.Name.Name] = true
 		}
 	}
 	bctx := buildCtx{
 		defs:       defs,
+		imports:    imports,
 		typeParams: typeParamMap(ts.TypeParams),
 	}
 	return &namedType{
@@ -1620,12 +1624,13 @@ func newNamedType(ts *ast.TypeSpec, defs *defs) *namedType {
 
 // newMethodType constructs a funcType for a method declaration, mapping receiver
 // type parameters to #N.
-func newMethodType(m *ast.FuncDecl, defs *defs) *funcType {
+func newMethodType(md methodDef, defs *defs) *funcType {
 	bctx := buildCtx{
 		defs:       defs,
-		typeParams: receiverTypeParamMap(m.Recv),
+		imports:    md.imports,
+		typeParams: receiverTypeParamMap(md.decl.Recv),
 	}
-	return newFuncType(m.Type, bctx)
+	return newFuncType(md.decl.Type, bctx)
 }
 
 // typeParamMap returns a map from type parameter names to their 0-based index (#N).
@@ -1871,9 +1876,10 @@ type aliasType struct {
 	target     syntaxType
 }
 
-func newAliasType(ts *ast.TypeSpec, defs *defs) *aliasType {
+func newAliasType(ts *ast.TypeSpec, imports map[string]string, defs *defs) *aliasType {
 	bctx := buildCtx{
 		defs:       defs,
+		imports:    imports,
 		typeParams: typeParamMap(ts.TypeParams),
 	}
 	return &aliasType{

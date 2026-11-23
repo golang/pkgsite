@@ -173,7 +173,7 @@ func TestDefs(t *testing.T) {
 	var gotMethods []string
 	for typeName, fns := range d.methods {
 		for _, fn := range fns {
-			gotMethods = append(gotMethods, typeName+"."+fn.Name.Name)
+			gotMethods = append(gotMethods, typeName+"."+fn.decl.Name.Name)
 		}
 	}
 	slices.Sort(gotMethods)
@@ -877,6 +877,210 @@ type A = struct {
 	}
 }
 
+func TestImportIdentifiers(t *testing.T) {
+	parse := func(t *testing.T, name, src string) *ast.File {
+		t.Helper()
+		f, err := parser.ParseFile(token.NewFileSet(), name, src, 0)
+		if err != nil {
+			t.Fatalf("ParseFile(%s): %v", name, err)
+		}
+		return f
+	}
+	check := func(t *testing.T, oldFiles, newFiles []*ast.File, want map[string]ChangeKind) (*API, *API) {
+		t.Helper()
+		oldAPI, err := NewAPI("p", "v1.0.0", oldFiles)
+		if err != nil {
+			t.Fatalf("NewAPI(old): %v", err)
+		}
+		newAPI, err := NewAPI("p", "v1.1.0", newFiles)
+		if err != nil {
+			t.Fatalf("NewAPI(new): %v", err)
+		}
+		got := maps.Collect(oldAPI.Changes(newAPI))
+		if !maps.Equal(got, want) {
+			t.Errorf("changes = %v, want %v", got, want)
+		}
+		return oldAPI, newAPI
+	}
+
+	t.Run("same path different identifiers", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport p1 \"example.com/pkg\"\nvar V p1.T\n")
+		newFile := parse(t, "p.go", "package p\nimport p2 \"example.com/pkg\"\nvar V p2.T\n")
+		oldAPI, newAPI := check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+		if got, want := oldAPI.Definition("V"), "var V example.com/pkg.T"; got != want {
+			t.Errorf("oldAPI.Definition(\"V\") = %q, want %q", got, want)
+		}
+		if got, want := newAPI.Definition("V"), "var V example.com/pkg.T"; got != want {
+			t.Errorf("newAPI.Definition(\"V\") = %q, want %q", got, want)
+		}
+		// Original ASTs must not be mutated.
+		sel := oldFile.Decls[1].(*ast.GenDecl).Specs[0].(*ast.ValueSpec).Type.(*ast.SelectorExpr)
+		if got := sel.X.(*ast.Ident).Name; got != "p1" {
+			t.Errorf("caller AST mutated: sel.X = %q, want \"p1\"", got)
+		}
+	})
+
+	t.Run("unnamed vs named import", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport \"example.com/pkg\"\nvar V pkg.T\n")
+		newFile := parse(t, "p.go", "package p\nimport p2 \"example.com/pkg\"\nvar V p2.T\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+
+	t.Run("same identifier different paths", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport p \"example.com/a\"\nvar V p.T\n")
+		newFile := parse(t, "p.go", "package p\nimport p \"example.com/b\"\nvar V p.T\n")
+		oldAPI, newAPI := check(t, []*ast.File{oldFile}, []*ast.File{newFile}, map[string]ChangeKind{"V": ChangeBreaking})
+		if got, want := oldAPI.Definition("V"), "var V example.com/a.T"; got != want {
+			t.Errorf("oldAPI.Definition(\"V\") = %q, want %q", got, want)
+		}
+		if got, want := newAPI.Definition("V"), "var V example.com/b.T"; got != want {
+			t.Errorf("newAPI.Definition(\"V\") = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("unnamed same base name different major version", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport \"example.com/pkg/v2\"\nvar V pkg.T\n")
+		newFile := parse(t, "p.go", "package p\nimport \"example.com/pkg/v3\"\nvar V pkg.T\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, map[string]ChangeKind{"V": ChangeBreaking})
+	})
+
+	t.Run("unnamed v2 vs named v2", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport \"example.com/pkg/v2\"\nvar V pkg.T\n")
+		newFile := parse(t, "p.go", "package p\nimport pv2 \"example.com/pkg/v2\"\nvar V pv2.T\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+
+	t.Run("v1 directory name preserved", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport \"k8s.io/api/core/v1\"\nvar V v1.Pod\n")
+		newFile := parse(t, "p.go", "package p\nimport corev1 \"k8s.io/api/core/v1\"\nvar V corev1.Pod\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+
+	t.Run("v2 directory name fallback", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport \"k8s.io/api/autoscaling/v2\"\nvar V v2.HPA\n")
+		newFile := parse(t, "p.go", "package p\nimport asv2 \"k8s.io/api/autoscaling/v2\"\nvar V asv2.HPA\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+
+	t.Run("gopkg.in version change", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport \"gopkg.in/yaml.v2\"\nvar V yaml.Node\n")
+		newFile := parse(t, "p.go", "package p\nimport \"gopkg.in/yaml.v3\"\nvar V yaml.Node\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, map[string]ChangeKind{"V": ChangeBreaking})
+	})
+
+	t.Run("go prefix import", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport \"example.com/go-rand\"\nvar V rand.T\n")
+		newFile := parse(t, "p.go", "package p\nimport r \"example.com/go-rand\"\nvar V r.T\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+
+	t.Run("swapped import identifiers", func(t *testing.T) {
+		oldFile := parse(t, "p.go", `package p
+import (
+	p1 "example.com/a"
+	p2 "example.com/b"
+)
+var A p1.T
+var B p2.T
+`)
+		newFile := parse(t, "p.go", `package p
+import (
+	p1 "example.com/b"
+	p2 "example.com/a"
+)
+var A p2.T
+var B p1.T
+`)
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+
+	t.Run("type positions and composite literals", func(t *testing.T) {
+		oldFile := parse(t, "p.go", `package p
+import p1 "example.com/pkg"
+
+const C p1.T = 0
+var (
+	V1 p1.T
+	V2 [p1.N]p1.T
+	V3 = p1.T{}
+	V4 = [...]p1.T{}
+	V5 = func(p1.T) p1.U { return p1.U{} }
+	V6 [p1.S.N]int
+)
+type A = p1.T
+type Named p1.T
+type GT[T p1.Constraint] []T
+type S struct {
+	p1.Embedded
+	F  map[p1.K][]p1.V
+	In interface {
+		p1.Reader
+		M(p1.T) p1.U
+	}
+}
+func F[T p1.Constraint](x T, y p1.G[T]) p1.R { return p1.R{} }
+func (S) M(x p1.T) p1.U { return p1.U{} }
+`)
+		newFile := parse(t, "p.go", `package p
+import p2 "example.com/pkg"
+
+const C p2.T = 0
+var (
+	V1 p2.T
+	V2 [p2.N]p2.T
+	V3 = p2.T{}
+	V4 = [...]p2.T{}
+	V5 = func(p2.T) p2.U { return p2.U{} }
+	V6 [p2.S.N]int
+)
+type A = p2.T
+type Named p2.T
+type GT[T p2.Constraint] []T
+type S struct {
+	p2.Embedded
+	F  map[p2.K][]p2.V
+	In interface {
+		p2.Reader
+		M(p2.T) p2.U
+	}
+}
+func F[T p2.Constraint](x T, y p2.G[T]) p2.R { return p2.R{} }
+func (S) M(x p2.T) p2.U { return p2.U{} }
+`)
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+
+	t.Run("cross-file type alias preserves originating import", func(t *testing.T) {
+		oldF1 := parse(t, "a.go", "package p\nimport x \"example.com/a\"\ntype Alias = x.T\n")
+		oldF2 := parse(t, "b.go", "package p\nimport x \"example.com/b\"\nvar V1 Alias\nvar V2 x.T\n")
+		newF1 := parse(t, "a.go", "package p\nimport y \"example.com/a\"\ntype Alias = y.T\n")
+		newF2 := parse(t, "b.go", "package p\nimport z \"example.com/b\"\nvar V1 z.T\nvar V2 z.T\n")
+		check(t, []*ast.File{oldF1, oldF2}, []*ast.File{newF1, newF2}, map[string]ChangeKind{"V1": ChangeBreaking})
+	})
+
+	t.Run("cross-file embedded struct preserves originating import", func(t *testing.T) {
+		oldF1 := parse(t, "a.go", "package p\nimport x \"example.com/a\"\ntype E struct { X x.T }\n")
+		oldF2 := parse(t, "b.go", "package p\nimport x \"example.com/b\"\ntype S struct { E; Y x.T }\n")
+		newF1 := parse(t, "a.go", "package p\nimport y \"example.com/a\"\ntype E struct { X y.T }\n")
+		newF2 := parse(t, "b.go", "package p\nimport z \"example.com/c\"\ntype S struct { E; Y z.T }\n")
+		check(t, []*ast.File{oldF1, oldF2}, []*ast.File{newF1, newF2}, map[string]ChangeKind{"S.Y": ChangeBreaking})
+	})
+
+	t.Run("cross-file method preserves originating import", func(t *testing.T) {
+		oldF1 := parse(t, "a.go", "package p\nimport x \"example.com/a\"\ntype S struct { X x.T }\n")
+		oldF2 := parse(t, "b.go", "package p\nimport x \"example.com/b\"\nfunc (S) M(x.T) {}\n")
+		newF1 := parse(t, "a.go", "package p\nimport y \"example.com/a\"\ntype S struct { X y.T }\n")
+		newF2 := parse(t, "b.go", "package p\nimport z \"example.com/b\"\nfunc (S) M(z.T) {}\n")
+		check(t, []*ast.File{oldF1, oldF2}, []*ast.File{newF1, newF2}, nil)
+	})
+
+	t.Run("blank and dot imports ignored", func(t *testing.T) {
+		oldFile := parse(t, "p.go", "package p\nimport _ \"example.com/side\"\nimport . \"example.com/dot\"\nvar V int\n")
+		newFile := parse(t, "p.go", "package p\nvar V int\n")
+		check(t, []*ast.File{oldFile}, []*ast.File{newFile}, nil)
+	})
+}
+
 func TestAliasMatching(t *testing.T) {
 	parseAPI := func(t *testing.T, version string, srcs ...string) *API {
 		t.Helper()
@@ -1553,6 +1757,37 @@ func F[X interface { *int | ~[]int }](X) {}
 func G[X interface { *string | ~[]string }](X) {}
 `,
 			want: map[string]ChangeKind{"G": ChangeBreaking},
+		},
+		{
+			name: "array length expressions with import identifiers",
+			oldSrc: `package p
+import (
+	"unsafe"
+	p1 "example.com/pkg"
+)
+var (
+	A [(p1.N)]int
+	B [p1.N + 1]int
+	C [unsafe.Sizeof(p1.G[p1.T]{})]int
+	D [unsafe.Sizeof(p1.S{F: p1.N})]int
+	E [p1.N]int
+)
+`,
+			newSrc: `package p
+import (
+	"unsafe"
+	p2 "example.com/pkg"
+	other "example.com/other"
+)
+var (
+	A [p2.N]int
+	B [p2.N + 1]int
+	C [unsafe.Sizeof(p2.G[p2.T]{})]int
+	D [unsafe.Sizeof(p2.S{F: p2.N})]int
+	E [other.N]int
+)
+`,
+			want: map[string]ChangeKind{"E": ChangeBreaking},
 		},
 		{
 			name: "generic alias to defined type rejects non-identity args mismatch",

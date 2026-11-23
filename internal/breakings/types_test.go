@@ -710,15 +710,15 @@ type S struct { A }`,
 			if err != nil {
 				t.Fatalf("newDefs: %v", err)
 			}
-			spec, ok := defs.types["S"]
+			td, ok := defs.types["S"]
 			if !ok {
 				t.Fatalf("type S not found")
 			}
-			st, ok := spec.Type.(*ast.StructType)
+			st, ok := td.spec.Type.(*ast.StructType)
 			if !ok {
-				t.Fatalf("type S is not a struct: %T", spec.Type)
+				t.Fatalf("type S is not a struct: %T", td.spec.Type)
 			}
-			got := newStructType(st, buildCtx{defs: defs})
+			got := newStructType(st, buildCtx{defs: defs, imports: td.imports})
 			gotTop := symbolNames(got.topLevelFields)
 			gotSel := symbolNames(got.selectableFields)
 			if !slices.Equal(gotTop, tc.wantTop) {
@@ -933,15 +933,15 @@ func parseStructType(t *testing.T, src, typeName string) *structType {
 	if err != nil {
 		t.Fatalf("newDefs: %v", err)
 	}
-	spec, ok := defs.types[typeName]
+	td, ok := defs.types[typeName]
 	if !ok {
 		t.Fatalf("type %s not found", typeName)
 	}
-	st, ok := spec.Type.(*ast.StructType)
+	st, ok := td.spec.Type.(*ast.StructType)
 	if !ok {
-		t.Fatalf("type %s is not a struct: %T", typeName, spec.Type)
+		t.Fatalf("type %s is not a struct: %T", typeName, td.spec.Type)
 	}
-	return newStructType(st, buildCtx{defs: defs})
+	return newStructType(st, buildCtx{defs: defs, imports: td.imports})
 }
 
 func TestBaseTypeName(t *testing.T) {
@@ -1041,11 +1041,11 @@ func parseNamedType(t *testing.T, src, typeName string) *namedType {
 	if err != nil {
 		t.Fatalf("newDefs: %v", err)
 	}
-	spec := defs.typeFor(typeName)
-	if spec == nil {
+	td := defs.typeFor(typeName)
+	if td == nil {
 		t.Fatalf("type %s not found", typeName)
 	}
-	return newNamedType(spec, defs)
+	return newNamedType(td.spec, td.imports, defs)
 }
 
 func TestNamedType(t *testing.T) {
@@ -1272,7 +1272,7 @@ func TestAliasType(t *testing.T) {
 		}
 		gd := f.Decls[0].(*ast.GenDecl)
 		ts := gd.Specs[0].(*ast.TypeSpec)
-		return newAliasType(ts, nil)
+		return newAliasType(ts, nil, nil)
 	}
 
 	testCases := []struct {

@@ -94,11 +94,11 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 	// Build a table of all top-level type aliases (exported and unexported) so
 	// comparisons can expand aliases without AST nodes.
 	aliases := map[string]aliasInfo{}
-	for name, spec := range defs.types {
-		if spec.Assign.IsValid() {
-			at := newAliasType(spec, defs)
+	for name, td := range defs.types {
+		if td.spec.Assign.IsValid() {
+			at := newAliasType(td.spec, td.imports, defs)
 			aliases[name] = aliasInfo{
-				exported:   spec.Name.IsExported(),
+				exported:   td.spec.Name.IsExported(),
 				typeParams: at.typeParams,
 				target:     at.target,
 			}
@@ -116,8 +116,8 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 	// Collect package doc comments and all top-level exported symbols from each file.
 	syms := newSymbolSet()
 	var docComments []string
-	for _, file := range files {
-		bctx := buildCtx{defs: defs}
+	for i, file := range files {
+		bctx := buildCtx{defs: defs, imports: defs.fileImports[i]}
 		if text := cleanDoc(file.Doc); text != "" {
 			docComments = append(docComments, text)
 		}
@@ -152,9 +152,9 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 						if spec.Name.IsExported() {
 							doc := symbolDoc(decl.Doc, spec.Doc)
 							if spec.Assign.IsValid() {
-								syms.add(spec.Name.Name, doc, token.TYPE, newAliasType(spec, defs))
+								syms.add(spec.Name.Name, doc, token.TYPE, newAliasType(spec, bctx.imports, defs))
 							} else {
-								syms.add(spec.Name.Name, doc, token.TYPE, newNamedType(spec, defs))
+								syms.add(spec.Name.Name, doc, token.TYPE, newNamedType(spec, bctx.imports, defs))
 							}
 						}
 					}
@@ -183,12 +183,12 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 		if !ok || ast.IsExported(name) {
 			continue
 		}
-		if spec := defs.typeFor(name); spec != nil && !spec.Assign.IsValid() {
+		if td := defs.typeFor(name); td != nil && !td.spec.Assign.IsValid() {
 			if api.unexportedNamed == nil {
 				api.unexportedNamed = map[string]*namedType{}
 			}
 			if _, exists := api.unexportedNamed[name]; !exists {
-				api.unexportedNamed[name] = newNamedType(spec, defs)
+				api.unexportedNamed[name] = newNamedType(td.spec, td.imports, defs)
 			}
 		}
 	}
@@ -586,21 +586,45 @@ func (a *API) memberDoc(st syntaxType, member string) string {
 	return ""
 }
 
-// defs holds all the top-level type and method definitions in a package.
+// typeDef is a top-level type declaration together with the import mapping
+// (local identifier -> import path) of the file that declares it.
+// The map is shared with other entries from the same file and must not be modified.
+type typeDef struct {
+	spec    *ast.TypeSpec
+	imports map[string]string
+}
+
+// methodDef is an exported method declaration together with the import mapping
+// (local identifier -> import path) of the file that declares it.
+// The map is shared with other entries from the same file and must not be modified.
+type methodDef struct {
+	decl    *ast.FuncDecl
+	imports map[string]string
+}
+
+// defs holds all the top-level type and method definitions in a package,
+// alongside the import identifier -> import path map of their declaring file.
 type defs struct {
-	types   map[string]*ast.TypeSpec   // all top-level types by name
-	methods map[string][]*ast.FuncDecl // exported methods by resolved receiver type name
+	types       map[string]typeDef     // all top-level types by name
+	methods     map[string][]methodDef // exported methods by resolved receiver type name
+	fileImports []map[string]string    // import mapping of each file, in the order given to newDefs
 }
 
 func newDefs(files []*ast.File) (*defs, error) {
 	d := &defs{
-		types:   map[string]*ast.TypeSpec{},
-		methods: map[string][]*ast.FuncDecl{},
+		types:       map[string]typeDef{},
+		methods:     map[string][]methodDef{},
+		fileImports: make([]map[string]string, len(files)),
 	}
 	// First pass: collect all top-level type declarations before scanning
 	// methods, so a method declared on a local type alias can be attached to its
-	// target defined type regardless of file order.
-	for _, file := range files {
+	// target defined type regardless of file order. Each entry keeps its declaring
+	// file's import mapping (local identifier -> import path) so cross-file
+	// lookups (aliases, embedded structs, and methods declared in another file)
+	// resolve qualified type names against the file where they were written.
+	for i, file := range files {
+		imports := fileImports(file)
+		d.fileImports[i] = imports
 		for _, decl := range file.Decls {
 			gd, ok := decl.(*ast.GenDecl)
 			if !ok || gd.Tok != token.TYPE {
@@ -608,12 +632,13 @@ func newDefs(files []*ast.File) (*defs, error) {
 			}
 			for _, spec := range gd.Specs {
 				spec := spec.(*ast.TypeSpec)
-				d.types[spec.Name.Name] = spec
+				d.types[spec.Name.Name] = typeDef{spec: spec, imports: imports}
 			}
 		}
 	}
 	// Second pass: collect exported methods keyed by their resolved base type.
-	for _, file := range files {
+	for i, file := range files {
+		imports := d.fileImports[i]
 		for _, decl := range file.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok || fn.Recv == nil || !fn.Name.IsExported() {
@@ -627,7 +652,7 @@ func newDefs(files []*ast.File) (*defs, error) {
 				return nil, fmt.Errorf("bad receiver: %+v", fn.Recv)
 			}
 			target := d.resolveAliasName(name)
-			d.methods[target] = append(d.methods[target], fn)
+			d.methods[target] = append(d.methods[target], methodDef{decl: fn, imports: imports})
 		}
 	}
 	return d, nil
@@ -643,11 +668,11 @@ func (d *defs) resolveAliasName(name string) string {
 	cur := name
 	for !seen[cur] {
 		seen[cur] = true
-		spec, ok := d.types[cur]
-		if !ok || !spec.Assign.IsValid() {
+		td, ok := d.types[cur]
+		if !ok || !td.spec.Assign.IsValid() {
 			return cur
 		}
-		expr := ast.Unparen(spec.Type)
+		expr := ast.Unparen(td.spec.Type)
 		switch t := expr.(type) {
 		case *ast.IndexExpr:
 			expr = ast.Unparen(t.X)
@@ -664,47 +689,51 @@ func (d *defs) resolveAliasName(name string) string {
 }
 
 // embeddedStruct resolves a local embedded field name (following local type
-// aliases, including pointer aliases) to its underlying *ast.StructType,
-// or nil if it does not refer to a local struct.
-func (d *defs) embeddedStruct(name string) *ast.StructType {
+// aliases, including pointer aliases) to its underlying *ast.StructType and
+// declaring file's imports, or (nil, nil) if it does not refer to a local struct.
+func (d *defs) embeddedStruct(name string) (*ast.StructType, map[string]string) {
 	if d == nil {
-		return nil
+		return nil, nil
 	}
 	seen := map[string]bool{}
 	cur := name
 	for !seen[cur] {
 		seen[cur] = true
-		spec, ok := d.types[cur]
+		td, ok := d.types[cur]
 		if !ok {
-			return nil
+			return nil, nil
 		}
-		expr := ast.Unparen(spec.Type)
+		expr := ast.Unparen(td.spec.Type)
 		if st, ok := expr.(*ast.StructType); ok {
-			return st
+			return st, td.imports
 		}
-		if !spec.Assign.IsValid() {
-			return nil
+		if !td.spec.Assign.IsValid() {
+			return nil, nil
 		}
 		next, hasSel := baseTypeName(expr)
 		if next == "" || hasSel {
-			return nil
+			return nil, nil
 		}
 		cur = next
 	}
-	return nil
+	return nil, nil
 }
 
-// typeFor returns the TypeSpec for the type with the given name, or nil if none.
-func (d *defs) typeFor(name string) *ast.TypeSpec {
+// typeFor returns the typeDef for the type with the given name, or nil if none.
+func (d *defs) typeFor(name string) *typeDef {
 	if d == nil {
 		return nil
 	}
-	return d.types[name]
+	td, ok := d.types[name]
+	if !ok {
+		return nil
+	}
+	return &td
 }
 
 // methodsFor returns the exported method declarations for the type with the given name,
 // or nil if there are none.
-func (d *defs) methodsFor(name string) []*ast.FuncDecl {
+func (d *defs) methodsFor(name string) []methodDef {
 	if d == nil {
 		return nil
 	}
@@ -732,6 +761,64 @@ func baseTypeName(typeExpr ast.Expr) (string, bool) {
 		default:
 			return "", false
 		}
+	}
+}
+
+// exprString formats a non-type expression, such as the length expression in an
+// array type like [p.N]T or [p.S.N]int, substituting file-local import
+// identifiers with their import paths wherever they appear at the head of a
+// selector expression.
+func exprString(expr ast.Expr, imports map[string]string) string {
+	switch e := expr.(type) {
+	case nil:
+		return "?"
+	case *ast.Ellipsis:
+		if e.Elt == nil {
+			return "..."
+		}
+		return "..." + exprString(e.Elt, imports)
+	case *ast.ParenExpr:
+		return "(" + exprString(e.X, imports) + ")"
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		if id, ok := e.X.(*ast.Ident); ok {
+			if p, ok := imports[id.Name]; ok {
+				return p + "." + e.Sel.Name
+			}
+		}
+		return exprString(e.X, imports) + "." + e.Sel.Name
+	case *ast.UnaryExpr:
+		return e.Op.String() + exprString(e.X, imports)
+	case *ast.BinaryExpr:
+		return exprString(e.X, imports) + " " + e.Op.String() + " " + exprString(e.Y, imports)
+	case *ast.CallExpr:
+		args := make([]string, len(e.Args))
+		for i, a := range e.Args {
+			args[i] = exprString(a, imports)
+		}
+		return exprString(e.Fun, imports) + "(" + strings.Join(args, ", ") + ")"
+	case *ast.IndexExpr:
+		return exprString(e.X, imports) + "[" + exprString(e.Index, imports) + "]"
+	case *ast.IndexListExpr:
+		indices := make([]string, len(e.Indices))
+		for i, idx := range e.Indices {
+			indices[i] = exprString(idx, imports)
+		}
+		return exprString(e.X, imports) + "[" + strings.Join(indices, ", ") + "]"
+	case *ast.KeyValueExpr:
+		return exprString(e.Key, imports) + ": " + exprString(e.Value, imports)
+	case *ast.CompositeLit:
+		if e.Type != nil {
+			elts := make([]string, len(e.Elts))
+			for i, el := range e.Elts {
+				elts[i] = exprString(el, imports)
+			}
+			return exprString(e.Type, imports) + "{" + strings.Join(elts, ", ") + "}"
+		}
+		return nodeString(e)
+	default:
+		return nodeString(e)
 	}
 }
 

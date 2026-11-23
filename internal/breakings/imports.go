@@ -4,8 +4,6 @@
 
 package breakings
 
-//lint:file-ignore U1000 Will be used in a subsequent CL.
-
 import (
 	"go/ast"
 	"go/token"
