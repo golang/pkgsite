@@ -21,7 +21,7 @@ import (
 	"golang.org/x/tools/txtar"
 )
 
-func TestTypeString(t *testing.T) {
+func TestNewTypeString(t *testing.T) {
 	testCases := []struct {
 		expr string
 		want string
@@ -58,7 +58,7 @@ func TestTypeString(t *testing.T) {
 		{"<-chan func(a, b int) bool", "<-chan func(int, int) bool"},
 		{"chan<- interface{ Read([]byte) (int, error); Close() error }", "chan<- interface{Close() error; Read([]byte) (int, error)}"},
 		{"chan (<-chan int)", "chan (<-chan int)"},
-		{"(int)", "(int)"},
+		{"(int)", "int"},
 		{"chan<- int", "chan<- int"},
 		{"T[int]", "T[int]"},
 		{"T[int, string]", "T[int, string]"},
@@ -75,9 +75,9 @@ func TestTypeString(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parser.ParseExpr(%q): %v", tc.expr, err)
 			}
-			got := typeString(expr)
+			got := newType(expr, buildCtx{}).String()
 			if got != tc.want {
-				t.Errorf("typeString(%q) = %q, want %q", tc.expr, got, tc.want)
+				t.Errorf("newType(%q).String() = %q, want %q", tc.expr, got, tc.want)
 			}
 		})
 	}
@@ -116,17 +116,22 @@ func TestTypeString(t *testing.T) {
 				t.Fatalf("parser.ParseFile(%q): %v", tc.decl, err)
 			}
 			fnType := f.Decls[0].(*ast.FuncDecl).Type
-			got := typeString(fnType)
+			got := newType(fnType, buildCtx{}).String()
 			if got != tc.want {
-				t.Errorf("typeString() for %q = %q, want %q", tc.decl, got, tc.want)
+				t.Errorf("newType().String() for %q = %q, want %q", tc.decl, got, tc.want)
 			}
 		}
 	})
 
 	t.Run("ast nodes", func(t *testing.T) {
 		ellipsis := &ast.Ellipsis{Elt: &ast.Ident{Name: "int"}}
-		if got, want := typeString(ellipsis), "...int"; got != want {
-			t.Errorf("typeString(ellipsis) = %q, want %q", got, want)
+		if got, want := newType(ellipsis, buildCtx{}).String(), "...int"; got != want {
+			t.Errorf("newType(ellipsis).String() = %q, want %q", got, want)
+		}
+
+		bareEllipsis := &ast.Ellipsis{}
+		if got, want := newType(bareEllipsis, buildCtx{}).String(), "..."; got != want {
+			t.Errorf("newType(bareEllipsis).String() = %q, want %q", got, want)
 		}
 
 		chanRecv := &ast.ChanType{
@@ -136,13 +141,13 @@ func TestTypeString(t *testing.T) {
 				Value: &ast.Ident{Name: "int"},
 			},
 		}
-		if got, want := typeString(chanRecv), "chan (<-chan int)"; got != want {
-			t.Errorf("typeString(chanRecv) = %q, want %q", got, want)
+		if got, want := newType(chanRecv, buildCtx{}).String(), "chan (<-chan int)"; got != want {
+			t.Errorf("newType(chanRecv).String() = %q, want %q", got, want)
 		}
 	})
 
-	if got, want := typeString(nil), "?"; got != want {
-		t.Errorf("typeString(nil) = %q, want %q", got, want)
+	if got, want := newType(nil, buildCtx{}).String(), "?"; got != want {
+		t.Errorf("newType(nil).String() = %q, want %q", got, want)
 	}
 }
 
@@ -497,20 +502,16 @@ func TestNewValueSpecType(t *testing.T) {
 			if tc.idx < len(spec.Values) {
 				val = spec.Values[tc.idx]
 			}
-			st := newValueSpecType(tok, spec.Type, val, nil)
-			s, ok := st.(*simpleType)
-			if !ok {
-				t.Fatalf("expected *simpleType, got %T", st)
-			}
-			if s.typeString != tc.want {
-				t.Errorf("newValueSpecType(%q, idx=%d) = %q, want %q", tc.decl, tc.idx, s.typeString, tc.want)
+			st := newValueSpecType(tok, spec.Type, val, buildCtx{})
+			if got := st.String(); got != tc.want {
+				t.Errorf("newValueSpecType(%q, idx=%d) = %q, want %q", tc.decl, tc.idx, got, tc.want)
 			}
 		})
 	}
 
 	t.Run("composite literal struct", func(t *testing.T) {
 		tok, spec := parseSpec("var V = struct{ X int }{}")
-		st := newValueSpecType(tok, spec.Type, spec.Values[0], nil)
+		st := newValueSpecType(tok, spec.Type, spec.Values[0], buildCtx{})
 		if _, ok := st.(*structType); !ok {
 			t.Fatalf("expected *structType, got %T", st)
 		}
@@ -518,9 +519,54 @@ func TestNewValueSpecType(t *testing.T) {
 
 	t.Run("func literal", func(t *testing.T) {
 		tok, spec := parseSpec("var V = func(int) bool { return true }")
-		st := newValueSpecType(tok, spec.Type, spec.Values[0], nil)
+		st := newValueSpecType(tok, spec.Type, spec.Values[0], buildCtx{})
 		if _, ok := st.(*funcType); !ok {
 			t.Fatalf("expected *funcType, got %T", st)
+		}
+	})
+
+	t.Run("shadowed universe type", func(t *testing.T) {
+		// A literal's default type is always the universe type, even when the
+		// package declares its own type with the same name. An explicit type
+		// annotation, on the other hand, refers to the package's declaration.
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, "p.go", "package p\ntype int string\ntype bool string\nvar V = 1\nvar W = true\nvar X int\n", 0)
+		if err != nil {
+			t.Fatalf("ParseFile: %v", err)
+		}
+		defs, err := newDefs([]*ast.File{f})
+		if err != nil {
+			t.Fatalf("newDefs: %v", err)
+		}
+		bctx := buildCtx{defs: defs}
+		universeInt := &typeName{kind: nameUniverse, name: "int"}
+		localInt := &typeName{kind: nameLocal, name: "int"}
+		universeBool := &typeName{kind: nameUniverse, name: "bool"}
+
+		var got []syntaxType
+		for _, decl := range f.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			spec := gd.Specs[0].(*ast.ValueSpec)
+			var val ast.Expr
+			if len(spec.Values) > 0 {
+				val = spec.Values[0]
+			}
+			got = append(got, newValueSpecType(gd.Tok, spec.Type, val, bctx))
+		}
+		want := []syntaxType{universeInt, universeBool, localInt}
+		if len(got) != len(want) {
+			t.Fatalf("got %d types, want %d", len(got), len(want))
+		}
+		for i := range want {
+			if !typesEqual(got[i], want[i]) {
+				t.Errorf("var #%d: got %v (%T), want %v", i, got[i], got[i], want[i])
+			}
+		}
+		if typesEqual(universeInt, localInt) {
+			t.Errorf("universe int and local int compared equal")
 		}
 	})
 }

@@ -18,7 +18,7 @@ func parseType(t *testing.T, src string) syntaxType {
 	t.Helper()
 	expr, err := parser.ParseExpr(src)
 	if err == nil {
-		return newType(expr, nil)
+		return newType(expr, buildCtx{})
 	}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "p.go", "package p\n"+src, 0)
@@ -27,14 +27,25 @@ func parseType(t *testing.T, src string) syntaxType {
 	}
 	switch d := f.Decls[0].(type) {
 	case *ast.FuncDecl:
-		return newType(d.Type, nil)
+		return newType(d.Type, buildCtx{})
 	case *ast.GenDecl:
 		spec := d.Specs[0].(*ast.TypeSpec)
-		return newType(spec.Type, nil)
+		return newType(spec.Type, buildCtx{})
 	default:
 		t.Fatalf("unknown decl %T", d)
 		panic("unreachable")
 	}
+}
+
+func typeStrings(ts []syntaxType) []string {
+	if len(ts) == 0 {
+		return nil
+	}
+	res := make([]string, len(ts))
+	for i, t := range ts {
+		res[i] = t.String()
+	}
+	return res
 }
 
 // maxChange returns the maximal change between two syntaxTypes.
@@ -51,7 +62,7 @@ func maxChange(old, new syntaxType) ChangeKind {
 	return res
 }
 
-func TestSimpleType(t *testing.T) {
+func TestTypeNameChanges(t *testing.T) {
 	testCases := []struct {
 		name string
 		old  syntaxType
@@ -72,8 +83,8 @@ func TestSimpleType(t *testing.T) {
 		},
 		{
 			name: "both empty",
-			old:  newSimpleType(nil),
-			new:  newSimpleType(nil),
+			old:  newType(nil, buildCtx{}),
+			new:  newType(nil, buildCtx{}),
 			want: ChangeOther,
 		},
 	}
@@ -88,7 +99,7 @@ func TestSimpleType(t *testing.T) {
 			})
 		}
 
-		// non-*simpleType should return changeBreaking
+		// non-*typeName should return changeBreaking
 		ft := &funcType{}
 		s := parseType(t, "int")
 		if got := maxChange(s, ft); got != ChangeBreaking {
@@ -159,15 +170,15 @@ func TestFuncType(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			ft := newFuncType(parseFuncType(tc.decl))
-			if !slices.Equal(ft.typeParams, tc.wantTypeParams) {
-				t.Errorf("newFuncType(%q).typeParams = %v, want %v", tc.decl, ft.typeParams, tc.wantTypeParams)
+			ft := newFuncType(parseFuncType(tc.decl), buildCtx{})
+			if got := typeStrings(ft.typeParams); !slices.Equal(got, tc.wantTypeParams) {
+				t.Errorf("newFuncType(%q).typeParams = %v, want %v", tc.decl, got, tc.wantTypeParams)
 			}
-			if !slices.Equal(ft.params, tc.wantParams) {
-				t.Errorf("newFuncType(%q).params = %v, want %v", tc.decl, ft.params, tc.wantParams)
+			if got := typeStrings(ft.params); !slices.Equal(got, tc.wantParams) {
+				t.Errorf("newFuncType(%q).params = %v, want %v", tc.decl, got, tc.wantParams)
 			}
-			if !slices.Equal(ft.results, tc.wantResults) {
-				t.Errorf("newFuncType(%q).results = %v, want %v", tc.decl, ft.results, tc.wantResults)
+			if got := typeStrings(ft.results); !slices.Equal(got, tc.wantResults) {
+				t.Errorf("newFuncType(%q).results = %v, want %v", tc.decl, got, tc.wantResults)
 			}
 			if ft.variadic != tc.wantVariadic {
 				t.Errorf("newFuncType(%q).variadic = %v, want %v", tc.decl, ft.variadic, tc.wantVariadic)
@@ -176,9 +187,9 @@ func TestFuncType(t *testing.T) {
 	}
 
 	t.Run("equal", func(t *testing.T) {
-		ft1 := newFuncType(parseFuncType("func f(a, b int) bool"))
-		ft2 := newFuncType(parseFuncType("func g(x, y int) bool"))
-		ft3 := newFuncType(parseFuncType("func h(x int, y string) bool"))
+		ft1 := newFuncType(parseFuncType("func f(a, b int) bool"), buildCtx{})
+		ft2 := newFuncType(parseFuncType("func g(x, y int) bool"), buildCtx{})
+		ft3 := newFuncType(parseFuncType("func h(x int, y string) bool"), buildCtx{})
 
 		if !ft1.equal(ft2) {
 			t.Errorf("expected ft1 (%+v) and ft2 (%+v) to be equal", ft1, ft2)
@@ -188,15 +199,19 @@ func TestFuncType(t *testing.T) {
 		}
 
 		// different typeParams should not be equal
-		ftDiffTypeParams := &funcType{typeParams: []string{"any"}, params: ft1.params, results: ft1.results}
+		ftDiffTypeParams := &funcType{
+			typeParams: []syntaxType{&typeName{kind: nameUniverse, name: "any"}},
+			params:     ft1.params,
+			results:    ft1.results,
+		}
 		if ft1.equal(ftDiffTypeParams) {
 			t.Errorf("expected ft1 (%+v) and ftDiffTypeParams (%+v) to NOT be equal", ft1, ftDiffTypeParams)
 		}
 
 		// non-*funcType should return false
-		st := newSimpleType(nil)
+		st := newType(ast.NewIdent("int"), buildCtx{})
 		if ft1.equal(st) {
-			t.Errorf("expected ft1.equal(simpleType) to be false")
+			t.Errorf("expected ft1.equal(typeName) to be false")
 		}
 	})
 
@@ -265,8 +280,8 @@ func TestFuncType(t *testing.T) {
 
 		for _, tc := range testCases {
 			t.Run(tc.name, func(t *testing.T) {
-				oldFT := newFuncType(parseFuncType(tc.oldDecl))
-				newFT := newFuncType(parseFuncType(tc.newDecl))
+				oldFT := newFuncType(parseFuncType(tc.oldDecl), buildCtx{})
+				newFT := newFuncType(parseFuncType(tc.newDecl), buildCtx{})
 				got := maxChange(oldFT, newFT)
 				if got != tc.want {
 					t.Errorf("(%q).change(%q) = %v, want %v", tc.oldDecl, tc.newDecl, got, tc.want)
@@ -275,37 +290,174 @@ func TestFuncType(t *testing.T) {
 		}
 
 		// non-*funcType should return changeBreaking
-		st := newSimpleType(nil)
-		oldFT := newFuncType(parseFuncType("func f()"))
+		st := newType(ast.NewIdent("int"), buildCtx{})
+		oldFT := newFuncType(parseFuncType("func f()"), buildCtx{})
 		if got := maxChange(oldFT, st); got != ChangeBreaking {
-			t.Errorf("expected change(oldFT, simpleType) to be changeBreaking, got %v", got)
+			t.Errorf("expected change(oldFT, typeName) to be changeBreaking, got %v", got)
 		}
 	})
 }
 
-func TestNewSimpleType(t *testing.T) {
+func TestUnknownType(t *testing.T) {
+	unknown := newType(nil, buildCtx{})
+	others := []syntaxType{
+		parseType(t, "int"),
+		parseType(t, "pkg.T"),
+		parseType(t, "*[]map[string]int"),
+		parseType(t, "func(int) bool"),
+		parseType(t, "struct{ X int }"),
+		parseType(t, "interface{ M() }"),
+		&untypedType{kind: "int"},
+		newType(nil, buildCtx{}),
+	}
+	for _, o := range others {
+		if !typesEqual(unknown, o) || !typesEqual(o, unknown) {
+			t.Errorf("typesEqual(?, %s) = false, want true", o)
+		}
+		for k, c := range typeChanges(unknown, o) {
+			t.Errorf("typeChanges(?, %s) yielded %q: %v, want none", o, k, c)
+		}
+		for k, c := range typeChanges(o, unknown) {
+			t.Errorf("typeChanges(%s, ?) yielded %q: %v, want none", o, k, c)
+		}
+	}
+	// Nested unknowns match too.
+	str := &typeName{kind: nameUniverse, name: "string"}
+	a := &mapType{key: str, elem: unknown}
+	b := parseType(t, "map[string]int")
+	if !typesEqual(a, b) {
+		t.Errorf("typesEqual(%s, %s) = false, want true", a, b)
+	}
+	c := parseType(t, "map[int]int")
+	if typesEqual(a, c) {
+		t.Errorf("typesEqual(%s, %s) = true, want false", a, c)
+	}
+}
+
+func TestNewTypeIdent(t *testing.T) {
 	expr, err := parser.ParseExpr("int")
 	if err != nil {
 		t.Fatalf("parser.ParseExpr: %v", err)
 	}
-	st := newSimpleType(expr)
-	if got, want := st.typeString, "int"; got != want {
-		t.Errorf("newSimpleType: got %q, want %q", got, want)
+	st := newType(expr, buildCtx{})
+	if got, want := st.String(), "int"; got != want {
+		t.Errorf("newType: got %q, want %q", got, want)
 	}
+}
+
+func TestTypesEqual(t *testing.T) {
+	testCases := []struct {
+		name string
+		a, b string
+		want bool
+	}{
+		// Basic and universe names.
+		{"same ident", "int", "int", true},
+		{"different ident", "int", "string", false},
+		{"qualified same", "io.Reader", "io.Reader", true},
+		{"qualified different name", "io.Reader", "io.Writer", false},
+		{"qualified different package", "a.T", "b.T", false},
+		{"local vs qualified", "T", "pkg.T", false},
+		{"parens ignored", "(int)", "int", true},
+
+		// Composite types.
+		{"pointer", "*int", "*int", true},
+		{"pointer vs value", "*int", "int", false},
+		{"slice vs array", "[]int", "[2]int", false},
+		{"array length", "[2]int", "[3]int", false},
+		{"map", "map[string]int", "map[string]int", true},
+		{"map key differs", "map[string]int", "map[int]int", false},
+		{"chan direction", "chan int", "<-chan int", false},
+		{"chan same", "chan<- int", "chan<- int", true},
+		{"instance", "T[int]", "T[int]", true},
+		{"instance args differ", "T[int]", "T[string]", false},
+		{"instance arity differs", "T[int]", "T[int, string]", false},
+
+		// Functions: names don't matter, variadic is part of the last param type.
+		{"func param names ignored", "func(a, b int) bool", "func(x int, y int) bool", true},
+		{"func variadic vs slice", "func(...int)", "func([]int)", false},
+		{"func results differ", "func() int", "func() string", false},
+		{"func results count differs", "func() int", "func() (int, error)", false},
+
+		// Inline structs: order, names, tags, unexported, and embedded all matter.
+		{"struct same", "struct{ X int; Y string }", "struct{ X int; Y string }", true},
+		{"struct field order", "struct{ X int; Y string }", "struct{ Y string; X int }", false},
+		{"struct field renamed", "struct{ X int }", "struct{ Y int }", false},
+		{"struct field added", "struct{ X int }", "struct{ X int; Y int }", false},
+		{"struct unexported field type", "struct{ x int }", "struct{ x string }", false},
+		{"struct tag same", "struct{ X int `json:\"x\"` }", "struct{ X int `json:\"x\"` }", true},
+		{"struct tag raw vs interpreted", "struct{ X int `json:\"x\"` }", "struct{ X int \"json:\\\"x\\\"\" }", true},
+		{"struct tag differs", "struct{ X int `json:\"x\"` }", "struct{ X int `json:\"y\"` }", false},
+		{"struct tag added", "struct{ X int }", "struct{ X int `json:\"x\"` }", false},
+		{"struct embedded vs named", "struct{ T }", "struct{ T T }", false},
+		{"struct embedded same", "struct{ T; *U }", "struct{ T; *U }", true},
+		{"struct embedded pointer differs", "struct{ T }", "struct{ *T }", false},
+
+		// Inline interfaces: method order doesn't matter; inline embeds flatten.
+		{"interface method order", "interface{ A(); B() }", "interface{ B(); A() }", true},
+		{"interface method signature", "interface{ A(int) }", "interface{ A(string) }", false},
+		{"interface method added", "interface{ A() }", "interface{ A(); B() }", false},
+		{"interface unexported method", "interface{ A(); m() }", "interface{ A() }", false},
+		{"interface inline embed flattened", "interface{ interface{ A() }; B() }", "interface{ A(); B() }", true},
+		{"interface inline embed duplicate", "interface{ A(); interface{ A() } }", "interface{ A() }", true},
+		{"interface embedded named order", "interface{ io.Reader; io.Writer }", "interface{ io.Writer; io.Reader }", true},
+		{"interface embedded named differs", "interface{ io.Reader }", "interface{ io.Writer }", false},
+		{"interface embedded named vs method", "interface{ io.Reader }", "interface{ Read([]byte) (int, error) }", false},
+
+		// Unions and approximation terms.
+		{"union order", "int | string", "string | int", true},
+		{"union duplicate", "int | int | string", "int | string", true},
+		{"union term differs", "int | string", "int | bool", false},
+		{"union approx vs exact", "~int | string", "int | string", false},
+		{"approx same", "~[]byte", "~[]byte", true},
+		{"approx nested paren", "(int | string) | bool", "int | (string | bool)", true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := parseType(t, tc.a)
+			b := parseType(t, tc.b)
+			if got := typesEqual(a, b); got != tc.want {
+				t.Errorf("typesEqual(%s, %s) = %t, want %t", tc.a, tc.b, got, tc.want)
+			}
+			if got := typesEqual(b, a); got != tc.want {
+				t.Errorf("typesEqual(%s, %s) = %t, want %t (symmetry)", tc.b, tc.a, got, tc.want)
+			}
+		})
+	}
+
+	t.Run("generic func type params", func(t *testing.T) {
+		same := []string{
+			"func f[T any](x T) T",
+			"func g[U any](y U) U",
+		}
+		a := parseType(t, same[0])
+		b := parseType(t, same[1])
+		if !typesEqual(a, b) {
+			t.Errorf("typesEqual(%q, %q) = false, want true", same[0], same[1])
+		}
+		c := parseType(t, "func h[T any, U any](x T, y U) U")
+		if typesEqual(a, c) {
+			t.Errorf("typesEqual(%q, %q) = true, want false", same[0], "func h[T any, U any](x T, y U) U")
+		}
+		d := parseType(t, "func k[T comparable](x T) T")
+		if typesEqual(a, d) {
+			t.Errorf("typesEqual(%q, %q) = true, want false (constraint)", same[0], "func k[T comparable](x T) T")
+		}
+	})
 }
 
 func TestSymbolSetChange(t *testing.T) {
 	oldSet := newSymbolSet()
-	oldSet.add("Removed", "", token.VAR, newSimpleType(ast.NewIdent("int")))
-	oldSet.add("Unchanged", "", token.VAR, newSimpleType(ast.NewIdent("string")))
-	oldSet.add("ChangedBreaking", "", token.VAR, newSimpleType(ast.NewIdent("int")))
+	oldSet.add("Removed", "", token.VAR, newType(ast.NewIdent("int"), buildCtx{}))
+	oldSet.add("Unchanged", "", token.VAR, newType(ast.NewIdent("string"), buildCtx{}))
+	oldSet.add("ChangedBreaking", "", token.VAR, newType(ast.NewIdent("int"), buildCtx{}))
 	oldSet.add("ChangedCompatible", "", token.FUNC, parseType(t, "func ChangedCompatible(x int)"))
 
 	newSet := newSymbolSet()
-	newSet.add("Unchanged", "", token.VAR, newSimpleType(ast.NewIdent("string")))
-	newSet.add("ChangedBreaking", "", token.VAR, newSimpleType(ast.NewIdent("bool")))
+	newSet.add("Unchanged", "", token.VAR, newType(ast.NewIdent("string"), buildCtx{}))
+	newSet.add("ChangedBreaking", "", token.VAR, newType(ast.NewIdent("bool"), buildCtx{}))
 	newSet.add("ChangedCompatible", "", token.FUNC, parseType(t, "func ChangedCompatible(x int, y ...string)"))
-	newSet.add("Added", "", token.VAR, newSimpleType(ast.NewIdent("float64")))
+	newSet.add("Added", "", token.VAR, newType(ast.NewIdent("float64"), buildCtx{}))
 
 	want := map[string]ChangeKind{
 		"Removed":           ChangeBreaking,
@@ -399,11 +551,11 @@ func TestInterfaceType(t *testing.T) {
 
 	t.Run("non-*interfaceType returns changeBreaking", func(t *testing.T) {
 		it := parseType(t, "interface{ M() }")
-		st := newSimpleType(ast.NewIdent("int"))
+		st := newType(ast.NewIdent("int"), buildCtx{})
 		got := maps.Collect(it.changes(st))
 		want := map[string]ChangeKind{"": ChangeBreaking}
 		if !maps.Equal(got, want) {
-			t.Errorf("changes(it, simpleType) = %v, want %v", got, want)
+			t.Errorf("changes(it, typeName) = %v, want %v", got, want)
 		}
 	})
 }
@@ -566,7 +718,7 @@ type S struct { A }`,
 			if !ok {
 				t.Fatalf("type S is not a struct: %T", spec.Type)
 			}
-			got := newStructType(st, defs)
+			got := newStructType(st, buildCtx{defs: defs})
 			gotTop := symbolNames(got.topLevelFields)
 			gotSel := symbolNames(got.selectableFields)
 			if !slices.Equal(gotTop, tc.wantTop) {
@@ -789,7 +941,7 @@ func parseStructType(t *testing.T, src, typeName string) *structType {
 	if !ok {
 		t.Fatalf("type %s is not a struct: %T", typeName, spec.Type)
 	}
-	return newStructType(st, defs)
+	return newStructType(st, buildCtx{defs: defs})
 }
 
 func TestBaseTypeName(t *testing.T) {
@@ -1042,7 +1194,7 @@ func (t T) unexportedMethod() {}
 		{
 			name: "non-*namedType is breaking",
 			old:  parseNamedType(t, "type T int", "T"),
-			new:  newSimpleType(ast.NewIdent("int")),
+			new:  newType(ast.NewIdent("int"), buildCtx{}),
 			want: map[string]ChangeKind{"": ChangeBreaking},
 		},
 		{

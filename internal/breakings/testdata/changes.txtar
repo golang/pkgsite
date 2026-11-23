@@ -277,6 +277,22 @@ const (
 
 //breaking CInt CBool CInt2 CBool2
 
+// If we can't determine the type of a const or var from its initializer,
+// assume it hasn't changed rather than report a false positive.
+//old
+const CToUnknown = true
+var VToUnknown = 1
+var VFuncToUnknown = func(int) {}
+var VFromUnknown = imp.V
+const CUnknownBoth = imp.A
+//new
+const CToUnknown = imp.C
+var VToUnknown = imp.V
+var VFuncToUnknown = imp.F
+var VFromUnknown = "s"
+const CUnknownBoth = imp.B
+// OK: unknown types match anything.
+
 
 //old
 type AliasToDef = int

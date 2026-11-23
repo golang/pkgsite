@@ -56,6 +56,7 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 	syms := newSymbolSet()
 	var docComments []string
 	for _, file := range files {
+		bctx := buildCtx{defs: defs}
 		if text := cleanDoc(file.Doc); text != "" {
 			docComments = append(docComments, text)
 		}
@@ -66,7 +67,7 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 				if decl.Recv != nil || !decl.Name.IsExported() {
 					continue
 				}
-				syms.add(decl.Name.Name, cleanDoc(decl.Doc), token.FUNC, newFuncType(decl.Type))
+				syms.add(decl.Name.Name, cleanDoc(decl.Doc), token.FUNC, newFuncType(decl.Type, bctx))
 			case *ast.GenDecl:
 				switch decl.Tok {
 				case token.CONST, token.VAR:
@@ -79,7 +80,7 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 								if i < len(spec.Values) {
 									val = spec.Values[i]
 								}
-								syms.add(name.Name, doc, decl.Tok, newValueSpecType(decl.Tok, spec.Type, val, defs))
+								syms.add(name.Name, doc, decl.Tok, newValueSpecType(decl.Tok, spec.Type, val, bctx))
 							}
 						}
 					}
@@ -112,18 +113,21 @@ func NewAPI(packagePath, version string, files []*ast.File) (*API, error) {
 // If there is an explicit type, this is easy. If not, we have to do some work.
 //
 // Constants can only be a handful of types, but untyped constants behave specially,
-// so prefix "untyped" to the type name because any change from typed to untyped or vice versa
+// so record them as untypedType because any change from typed to untyped or vice versa
 // is breaking.
 //
 // Variables can be assigned many values without a type. Don't try to figure them all out, just
 // do common ones.
-func newValueSpecType(tok token.Token, typ, value ast.Expr, defs *defs) syntaxType {
+func newValueSpecType(tok token.Token, typ, value ast.Expr, bctx buildCtx) syntaxType {
 	if typ != nil {
-		return newType(typ, defs)
+		return newType(typ, bctx)
 	}
 	if value == nil {
-		return &simpleType{typeString: "?"}
+		return &unknownType{text: "?"}
 	}
+	// Strip outer parentheses and simple unary operators (+x, -x, !true, !false)
+	// so signed numeric literals and negated booleans infer the same type as the
+	// underlying literal.
 	val := ast.Unparen(value)
 	if u, ok := val.(*ast.UnaryExpr); ok {
 		switch u.Op {
@@ -137,40 +141,45 @@ func newValueSpecType(tok token.Token, typ, value ast.Expr, defs *defs) syntaxTy
 	}
 	switch tok {
 	case token.CONST:
+		// Unannotated constants initialized from literals are untyped, which affects
+		// assignability. Use BasicLit's token kind for numeric/rune/string literals.
 		if lit, ok := val.(*ast.BasicLit); ok {
-			return &simpleType{typeString: "untyped " + strings.ToLower(lit.Kind.String())}
+			return &untypedType{kind: strings.ToLower(lit.Kind.String())}
 		}
+		// In go/ast, true and false are predeclared identifiers rather than BasicLits.
 		if id, ok := val.(*ast.Ident); ok && (id.Name == "true" || id.Name == "false") {
-			return &simpleType{typeString: "untyped bool"}
+			return &untypedType{kind: "bool"}
 		}
 	case token.VAR:
+		// Variables assigned untyped literals take the literal's default type in the
+		// universe block (not any package-local shadowing declaration).
 		switch val := val.(type) {
 		case *ast.BasicLit:
 			switch val.Kind {
 			case token.INT:
-				return &simpleType{typeString: "int"}
+				return &typeName{kind: nameUniverse, name: "int"}
 			case token.FLOAT:
-				return &simpleType{typeString: "float64"}
+				return &typeName{kind: nameUniverse, name: "float64"}
 			case token.IMAG:
-				return &simpleType{typeString: "complex128"}
+				return &typeName{kind: nameUniverse, name: "complex128"}
 			case token.CHAR:
-				return &simpleType{typeString: "int32"}
+				return &typeName{kind: nameUniverse, name: "int32"}
 			case token.STRING:
-				return &simpleType{typeString: "string"}
+				return &typeName{kind: nameUniverse, name: "string"}
 			}
 		case *ast.Ident:
 			if val.Name == "true" || val.Name == "false" {
-				return &simpleType{typeString: "bool"}
+				return &typeName{kind: nameUniverse, name: "bool"}
 			}
 		case *ast.CompositeLit:
 			if val.Type != nil {
-				return newType(val.Type, defs)
+				return newType(val.Type, bctx)
 			}
 		case *ast.FuncLit:
-			return newFuncType(val.Type)
+			return newFuncType(val.Type, bctx)
 		}
 	}
-	return &simpleType{typeString: "?"}
+	return &unknownType{text: "?"}
 }
 
 // Changes returns an iterator over the breaking and call-compatible changes between
@@ -216,12 +225,16 @@ func (a *API) Definition(name string) string {
 			return fmt.Sprintf("const %s %s", top, st.String())
 		case token.TYPE:
 			if alias, ok := st.(*aliasType); ok {
-				return fmt.Sprintf("type %s %s", top, alias.String())
+				tp := ""
+				if len(alias.typeParams) > 0 {
+					tp = "[" + joinTypeStrings(alias.typeParams, ", ") + "]"
+				}
+				return fmt.Sprintf("type %s%s = %s", top, tp, alias.target.String())
 			}
 			if named, ok := st.(*namedType); ok {
 				tp := ""
 				if len(named.typeParams) > 0 {
-					tp = "[" + strings.Join(named.typeParams, ", ") + "]"
+					tp = "[" + joinTypeStrings(named.typeParams, ", ") + "]"
 				}
 				if named.underlying != nil {
 					return fmt.Sprintf("type %s%s %s", top, tp, named.underlying.String())
@@ -525,221 +538,6 @@ func baseTypeName(typeExpr ast.Expr) (string, bool) {
 			return "", false
 		}
 	}
-}
-
-// typeString returns a string for the given type expression that represents the type.
-// If two such strings are equal, then the corresponding types are equal.
-// typeString returns "?" if typeExpr is nil.
-func typeString(typeExpr ast.Expr) string {
-	switch t := typeExpr.(type) {
-	case nil:
-		return "?"
-	case *ast.StarExpr:
-		return "*" + typeString(t.X)
-	case *ast.ArrayType:
-		if t.Len == nil {
-			return "[]" + typeString(t.Elt)
-		}
-		return "[" + nodeString(t.Len) + "]" + typeString(t.Elt)
-	case *ast.MapType:
-		return "map[" + typeString(t.Key) + "]" + typeString(t.Value)
-	case *ast.ChanType:
-		switch t.Dir {
-		case ast.RECV:
-			return "<-chan " + typeString(t.Value)
-		case ast.SEND:
-			return "chan<- " + typeString(t.Value)
-		default:
-			s := typeString(t.Value)
-			if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") {
-				return "chan " + s
-			}
-			if strings.HasPrefix(s, "<-chan") {
-				return "chan (" + s + ")"
-			}
-			return "chan " + s
-		}
-	case *ast.ParenExpr:
-		return "(" + typeString(t.X) + ")"
-	case *ast.Ellipsis:
-		return "..." + typeString(t.Elt)
-	case *ast.IndexExpr:
-		return typeString(t.X) + "[" + typeString(t.Index) + "]"
-	case *ast.IndexListExpr:
-		indices := make([]string, 0, len(t.Indices))
-		for _, idx := range t.Indices {
-			indices = append(indices, typeString(idx))
-		}
-		return typeString(t.X) + commaList(indices, "[", "]")
-	case *ast.UnaryExpr:
-		return t.Op.String() + typeString(t.X)
-	case *ast.BinaryExpr:
-		return typeString(t.X) + " " + t.Op.String() + " " + typeString(t.Y)
-	case *ast.FuncType:
-		return "func" + sigString(t)
-	case *ast.StructType:
-		return structString(t)
-	case *ast.InterfaceType:
-		return interfaceString(t)
-	default:
-		return nodeString(t)
-	}
-}
-
-// interfaceString returns a string representation of an interface type
-// with sorted methods and canonical formatting (e.g., "interface{Close() error; Read([]byte) (int, error)}").
-// Embedded interfaces should be expanded to their methods, but that would require
-// access to other packages; their names are included instead.
-func interfaceString(it *ast.InterfaceType) string {
-	methods := interfaceMethods(it)
-	if len(methods) == 0 {
-		return "interface{}"
-	}
-	slices.Sort(methods)
-	methods = slices.Compact(methods)
-	return "interface{" + strings.Join(methods, "; ") + "}"
-}
-
-func interfaceMethods(it *ast.InterfaceType) []string {
-	if it == nil || it.Methods == nil {
-		return nil
-	}
-	var methods []string
-	for _, m := range it.Methods.List {
-		if len(m.Names) > 0 {
-			if ft, ok := m.Type.(*ast.FuncType); ok {
-				for _, name := range m.Names {
-					methods = append(methods, name.Name+sigString(ft))
-				}
-			}
-			continue
-		}
-
-		// Handle embedded types.
-		if embedded, ok := m.Type.(*ast.InterfaceType); ok {
-			methods = append(methods, interfaceMethods(embedded)...)
-		} else {
-			methods = append(methods, typeString(m.Type))
-		}
-	}
-	return methods
-}
-
-// structString returns a string representation of a struct type
-// with expanded field lists and canonical formatting (e.g., "struct{X T; Y T}").
-func structString(st *ast.StructType) string {
-	if st == nil || st.Fields == nil || len(st.Fields.List) == 0 {
-		return "struct{}"
-	}
-	var fields []string
-	for _, f := range st.Fields.List {
-		tstr := typeString(f.Type)
-		tag := ""
-		if f.Tag != nil {
-			tag = " " + f.Tag.Value
-		}
-		if len(f.Names) == 0 {
-			fields = append(fields, tstr+tag)
-		} else {
-			for _, name := range f.Names {
-				fields = append(fields, name.Name+" "+tstr+tag)
-			}
-		}
-	}
-	return "struct{" + strings.Join(fields, "; ") + "}"
-}
-
-// sigString returns a string representation of a function signature
-// without parameter or return names (e.g., "(int, int) bool").
-func sigString(ft *ast.FuncType) string {
-	if ft == nil {
-		return ""
-	}
-	tpm := typeParamMap(ft.TypeParams)
-	typeParamTypes := fieldListTypes(ft.TypeParams, tpm)
-	paramTypes := fieldListTypes(ft.Params, tpm)
-	resTypes := fieldListTypes(ft.Results, tpm)
-
-	var buf strings.Builder
-
-	if len(typeParamTypes) > 0 {
-		buf.WriteString(commaList(typeParamTypes, "[", "]"))
-	}
-
-	buf.WriteString(commaList(paramTypes, "(", ")"))
-
-	if len(resTypes) == 1 {
-		buf.WriteString(" ")
-		buf.WriteString(resTypes[0])
-	} else if len(resTypes) > 1 {
-		buf.WriteString(" ")
-		buf.WriteString(commaList(resTypes, "(", ")"))
-	}
-	return buf.String()
-}
-
-func commaList(parts []string, left, right string) string {
-	return left + strings.Join(parts, ", ") + right
-}
-
-// fieldListTypes returns the types of a field list, ignoring the field names.
-// Note that "field" here means more than just a struct field: it could be
-// the arguments or return values of a function.
-func fieldListTypes(fl *ast.FieldList, typeParams map[string]string) []string {
-	if fl == nil {
-		return nil
-	}
-	var typeStrings []string
-	for _, f := range fl.List {
-		// convert "x, y, z T", to "T, T, T"
-		n := max(1, len(f.Names))
-		t := substTypeParams(f.Type, typeParams)
-		tstr := typeString(t)
-		for range n {
-			typeStrings = append(typeStrings, tstr)
-		}
-	}
-	return typeStrings
-}
-
-// typeParamMap returns a map from type parameter names to their #N representation.
-func typeParamMap(fl *ast.FieldList) map[string]string {
-	if fl == nil {
-		return nil
-	}
-	m := make(map[string]string)
-	i := 0
-	for _, f := range fl.List {
-		for _, name := range f.Names {
-			if name.Name != "_" {
-				m[name.Name] = fmt.Sprintf("#%d", i)
-			}
-			i++
-		}
-	}
-	return m
-}
-
-// substTypeParams returns expr with type parameter names replaced by their #N representation.
-// It assumes the expr has already been copied from the original.
-func substTypeParams(expr ast.Expr, typeParams map[string]string) ast.Expr {
-	if expr == nil || len(typeParams) == 0 {
-		return expr
-	}
-	return astutil.Apply(expr, func(c *astutil.Cursor) bool {
-		if _, ok := c.Node().(*ast.SelectorExpr); ok {
-			return false
-		}
-		if _, ok := c.Parent().(*ast.Field); ok && c.Name() == "Names" {
-			return false
-		}
-		if id, ok := c.Node().(*ast.Ident); ok {
-			if subst, ok := typeParams[id.Name]; ok {
-				c.Replace(&ast.Ident{NamePos: id.NamePos, Name: subst})
-			}
-		}
-		return true
-	}, nil).(ast.Expr)
 }
 
 // nodeString returns a string for node.
