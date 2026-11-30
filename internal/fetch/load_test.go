@@ -75,6 +75,19 @@ func TestMatchingFiles(t *testing.T) {
 		jsonWant["json.go"] = []byte(jsonv2Body)
 	}
 
+	simdStableBody := `
+		//go:build goexperiment.simdstable && amd64
+
+		package archsimd
+		var X int
+	`
+	simdBody := `
+		//go:build goexperiment.simd && amd64
+
+		package archsimd
+		var Y int
+	`
+
 	for _, test := range []struct {
 		name         string
 		goos, goarch string
@@ -142,6 +155,20 @@ func TestMatchingFiles(t *testing.T) {
 			importPath: "example.com/other",
 			contents:   otherContents,
 			want:       otherWant,
+		},
+		{
+			name:       "simdstable",
+			goos:       "linux",
+			goarch:     "amd64",
+			importPath: "simd/archsimd",
+			contents: map[string]string{
+				"stable.go": simdStableBody,
+				"exp.go":    simdBody,
+			},
+			want: map[string][]byte{
+				"stable.go": []byte(simdStableBody),
+				"exp.go":    []byte(simdBody),
+			},
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

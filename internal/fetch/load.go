@@ -457,7 +457,8 @@ func matchingFiles(goos, goarch string, importPath string, allFiles map[string][
 	case "runtime/secret":
 		bctx.ToolTags = append(bctx.ToolTags, "goexperiment.runtimesecret")
 	case "simd", "simd/archsimd":
-		bctx.ToolTags = append(bctx.ToolTags, "goexperiment.simd")
+		// In Go 1.28, the simd experiment implies simdstable, which gates most simd files.
+		bctx.ToolTags = append(bctx.ToolTags, "goexperiment.simd", "goexperiment.simdstable")
 	}
 
 	// Copy the input map so we don't modify it.
