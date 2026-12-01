@@ -193,6 +193,12 @@
   padding-left: 1rem;
 }
 
+/* In the sticky header the details are at the right edge of the viewport,
+   so anchor the tooltip bubble to the right to keep it from overflowing. */
+.go-Main-headerDetails[data-fixed] .go-Tooltip p {
+  right: 0;
+}
+
 .go-Main-nav--sticky {
   position: sticky;
   top: var(--js-sticky-header-height, 3.5rem);
