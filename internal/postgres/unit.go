@@ -234,11 +234,14 @@ func (db *DB) GetUnit(ctx context.Context, um *internal.UnitMeta, fields interna
 	defer derrors.WrapStack(&err, "GetUnit(ctx, %q, %q, %q, %v)", um.Path, um.ModulePath, um.Version, bc)
 
 	u := &internal.Unit{UnitMeta: *um}
-	if fields&internal.WithMain != 0 {
+	switch {
+	case fields&internal.WithMain != 0:
 		u, err = db.getUnitWithAllFields(ctx, um, fields, bc)
-		if err != nil {
-			return nil, err
-		}
+	case fields&internal.WithDocsSource != 0:
+		u, err = db.getUnitWithDocs(ctx, um, bc)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if fields&internal.WithImports == 0 &&
 		fields&internal.WithLicenses == 0 {
@@ -637,6 +640,43 @@ func (db *DB) getUnitWithAllFields(ctx context.Context, um *internal.UnitMeta, f
 		}
 	}
 	return &u, nil
+}
+
+// getUnitWithDocs returns a Unit with only the documentation, including its
+// source, for the build context that best matches bc, along with the
+// unit-level information that getUnitContext provides (BuildContexts and
+// IsRedistributable). It is much cheaper than getUnitWithAllFields, which
+// also reads the README, every package in the module, and symbol history.
+//
+// It returns derrors.NotFound if the unit does not exist. If the unit exists
+// but has no documentation for bc, Documentation is nil.
+func (db *DB) getUnitWithDocs(ctx context.Context, um *internal.UnitMeta, bc internal.BuildContext) (_ *internal.Unit, err error) {
+	defer derrors.WrapStack(&err, "getUnitWithDocs(ctx, %q, %q, %q, %v)", um.Path, um.ModulePath, um.Version, bc)
+	defer stats.Elapsed(ctx, "getUnitWithDocs")()
+
+	uc, err := db.getUnitContext(ctx, um.Path, um.ModulePath, um.Version, bc)
+	if err != nil {
+		return nil, err
+	}
+	u := &internal.Unit{
+		UnitMeta:          *um,
+		BuildContexts:     uc.bcs,
+		IsRedistributable: uc.isRedistributable,
+	}
+	if uc.docID == 0 {
+		return u, nil
+	}
+	doc := &internal.Documentation{GOOS: uc.bestBC.GOOS, GOARCH: uc.bestBC.GOARCH}
+	err = db.db.QueryRow(ctx, `
+		SELECT synopsis, source
+		FROM documentation
+		WHERE id = $1
+	`, uc.docID).Scan(database.NullIsEmpty(&doc.Synopsis), &doc.Source)
+	if err != nil {
+		return nil, err
+	}
+	u.Documentation = []*internal.Documentation{doc}
+	return u, nil
 }
 
 type dbPath struct {

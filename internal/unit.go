@@ -113,8 +113,18 @@ const StringFieldMissing = "!MISSING"
 
 // FieldSet bits for fields that can be conditionally read from the data store.
 const (
+	// WithMain populates the fields shown on a unit's main page: README,
+	// subdirectories, build contexts, documentation metadata (GOOS, GOARCH
+	// and synopsis), import counts and symbol history.
 	WithMain FieldSet = 1 << iota
+	// WithImports populates Imports.
 	WithImports
+	// WithLicenses populates LicenseContents.
 	WithLicenses
+	// WithDocsSource populates Documentation for the build context that best
+	// matches the requested one, including its encoded Source. It may be
+	// used alone, when only the documentation is needed, or with WithMain.
+	// Used alone, it also sets BuildContexts and IsRedistributable, but none
+	// of the other WithMain fields.
 	WithDocsSource
 )

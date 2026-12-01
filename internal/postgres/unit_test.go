@@ -685,13 +685,15 @@ func TestGetUnitFieldSet(t *testing.T) {
 
 	cleanFields := func(u *internal.Unit, fields internal.FieldSet) {
 		// Add/remove fields based on the FieldSet specified.
-		if fields&internal.WithMain != 0 {
-			if fields&internal.WithDocsSource != 0 {
-				u.Documentation = []*internal.Documentation{sample.Doc}
-			} else {
-				u.Documentation = []*internal.Documentation{{GOOS: "all", GOARCH: "all", Synopsis: sample.Doc.Synopsis}}
-			}
+		switch {
+		case fields&internal.WithDocsSource != 0:
+			u.Documentation = []*internal.Documentation{sample.Doc}
 			u.BuildContexts = []internal.BuildContext{internal.BuildContextAll}
+		case fields&internal.WithMain != 0:
+			u.Documentation = []*internal.Documentation{{GOOS: "all", GOARCH: "all", Synopsis: sample.Doc.Synopsis}}
+			u.BuildContexts = []internal.BuildContext{internal.BuildContextAll}
+		}
+		if fields&internal.WithMain != 0 {
 			u.Readme = readme
 			u.NumImports = len(sample.Imports())
 			u.Subdirectories = []*internal.PackageMeta{
@@ -728,6 +730,16 @@ func TestGetUnitFieldSet(t *testing.T) {
 			name:   "WithMain|WithDocsSource",
 			fields: internal.WithMain | internal.WithDocsSource,
 			want:   unit("a.com/m/dir/p", "a.com/m", "v1.2.3", "", readme, []string{}),
+		},
+		{
+			name:   "WithDocsSource",
+			fields: internal.WithDocsSource,
+			want:   unitNoLicenses("a.com/m/dir/p", "a.com/m", "v1.2.3", "", nil, []string{}),
+		},
+		{
+			name:   "WithDocsSource|WithLicenses",
+			fields: internal.WithDocsSource | internal.WithLicenses,
+			want:   unitNoLicenses("a.com/m/dir/p", "a.com/m", "v1.2.3", "", nil, []string{}),
 		},
 		{
 			name:   "WithImports",
@@ -788,7 +800,7 @@ func TestGetUnitBuildContext(t *testing.T) {
 		"v1.2.3",
 		"p",
 		true)
-	for _, test := range []struct {
+	tests := []struct {
 		goos, goarch string
 		want         *internal.Documentation
 	}{
@@ -797,24 +809,45 @@ func TestGetUnitBuildContext(t *testing.T) {
 		{"windows", "amd64", windowsDoc},
 		{"linux", "", linuxDoc},
 		{"wasm", "js", nil},
+	}
+	// Both field sets that read documentation source must select the same
+	// documentation and set BuildContexts.
+	for _, fs := range []struct {
+		name   string
+		fields internal.FieldSet
+	}{
+		{"WithMain|WithDocsSource", internal.WithMain | internal.WithDocsSource},
+		{"WithDocsSource", internal.WithDocsSource},
 	} {
-		t.Run(fmt.Sprintf("%s-%s", test.goos, test.goarch), func(t *testing.T) {
-			bc := internal.BuildContext{GOOS: test.goos, GOARCH: test.goarch}
-			u, err := testDB.GetUnit(ctx, um, internal.WithMain|internal.WithDocsSource, bc)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := u.Documentation
-			var want []*internal.Documentation
-			if test.want != nil {
-				want = []*internal.Documentation{test.want}
-			}
-			if diff := cmp.Diff(want, got); diff != "" {
-				t.Errorf("mismatch (-want, +got):\n%s", diff)
-			}
-			wantb := []internal.BuildContext{internal.BuildContextLinux, internal.BuildContextWindows}
-			if got := u.BuildContexts; !cmp.Equal(got, wantb) {
-				t.Errorf("got %v, want %v", got, wantb)
+		for _, test := range tests {
+			t.Run(fmt.Sprintf("%s/%s-%s", fs.name, test.goos, test.goarch), func(t *testing.T) {
+				bc := internal.BuildContext{GOOS: test.goos, GOARCH: test.goarch}
+				u, err := testDB.GetUnit(ctx, um, fs.fields, bc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := u.Documentation
+				var want []*internal.Documentation
+				if test.want != nil {
+					want = []*internal.Documentation{test.want}
+				}
+				if diff := cmp.Diff(want, got); diff != "" {
+					t.Errorf("mismatch (-want, +got):\n%s", diff)
+				}
+				wantb := []internal.BuildContext{internal.BuildContextLinux, internal.BuildContextWindows}
+				if got := u.BuildContexts; !cmp.Equal(got, wantb) {
+					t.Errorf("got %v, want %v", got, wantb)
+				}
+				if !u.IsRedistributable {
+					t.Error("IsRedistributable = false, want true")
+				}
+			})
+		}
+		t.Run(fs.name+"/not found", func(t *testing.T) {
+			missing := sample.UnitMeta("a.com/twodoc/nope", "a.com/twodoc", "v1.2.3", "nope", true)
+			_, err := testDB.GetUnit(ctx, missing, fs.fields, internal.BuildContext{})
+			if !errors.Is(err, derrors.NotFound) {
+				t.Errorf("got %v, want NotFound", err)
 			}
 		})
 	}

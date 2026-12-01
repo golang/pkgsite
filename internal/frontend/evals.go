@@ -110,9 +110,7 @@ type evalsDetails struct {
 }
 
 func fetchEvalsDetails(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) (*evalsDetails, error) {
-	// WithMain is required for the postgres DataSource to populate
-	// u.Documentation at all; WithDocsSource alone is not enough.
-	u, err := ds.GetUnit(ctx, um, internal.WithMain|internal.WithLicenses|internal.WithDocsSource, internal.BuildContext{})
+	u, err := ds.GetUnit(ctx, um, internal.WithLicenses|internal.WithDocsSource, internal.BuildContext{})
 	if err != nil {
 		return nil, err
 	}
@@ -277,11 +275,7 @@ func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *in
 		} else {
 			vum := *um
 			vum.Version = ver
-			// TODO: GetUnit with WithMain also fetches the README, symbol
-			// history and more, for each of up to maxBreakableVersions
-			// versions on every page view. Add a DataSource method that
-			// returns only the documentation source, or cache the result.
-			vu, err := ds.GetUnit(ctx, &vum, internal.WithMain|internal.WithDocsSource, internal.BuildContext{})
+			vu, err := ds.GetUnit(ctx, &vum, internal.WithDocsSource, internal.BuildContext{})
 			if err != nil {
 				if errors.Is(err, derrors.NotFound) {
 					return nil, nil

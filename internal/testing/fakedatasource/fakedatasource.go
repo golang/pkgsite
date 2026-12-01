@@ -154,20 +154,17 @@ func (ds *FakeDataSource) GetUnit(ctx context.Context, um *internal.UnitMeta, fi
 		u2.Imports = nil
 	}
 	// Return only the Documentation matching the given BuildContext, if any.
-	if fields&internal.WithDocsSource != 0 {
-		if d := internal.DocumentationForBuildContext(u.Documentation, bc); d != nil {
-			u2.Documentation = []*internal.Documentation{d}
-		} else {
-			u2.Documentation = nil
-		}
-	} else if fields&internal.WithMain != 0 {
-		if d := internal.DocumentationForBuildContext(u.Documentation, bc); d != nil {
-			u2.Documentation = []*internal.Documentation{{GOOS: d.GOOS, GOARCH: d.GOARCH, Synopsis: d.Synopsis}}
-		} else {
-			u2.Documentation = nil
-		}
-	} else {
+	// Like the postgres DataSource, include its Source only if WithDocsSource
+	// is set, and return no Documentation at all unless WithMain or
+	// WithDocsSource is set.
+	d := internal.DocumentationForBuildContext(u.Documentation, bc)
+	switch {
+	case d == nil, fields&(internal.WithMain|internal.WithDocsSource) == 0:
 		u2.Documentation = nil
+	case fields&internal.WithDocsSource != 0:
+		u2.Documentation = []*internal.Documentation{d}
+	default:
+		u2.Documentation = []*internal.Documentation{{GOOS: d.GOOS, GOARCH: d.GOARCH, Synopsis: d.Synopsis}}
 	}
 	return &u2, nil
 }
