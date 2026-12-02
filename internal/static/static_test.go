@@ -7,8 +7,69 @@
 package static
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
+
+func TestWriteFileIfChanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "out.min.css")
+
+	// checkDir verifies that the file has the expected contents and that no
+	// temporary files were left behind.
+	checkDir := func(t *testing.T, want string) {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != want {
+			t.Errorf("contents = %q, want %q", got, want)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name() != filepath.Base(path) {
+				t.Errorf("unexpected file left behind: %s", e.Name())
+			}
+		}
+	}
+
+	t.Run("create", func(t *testing.T) {
+		if err := writeFileIfChanged(path, []byte("one")); err != nil {
+			t.Fatal(err)
+		}
+		checkDir(t, "one")
+	})
+
+	t.Run("replace", func(t *testing.T) {
+		if err := writeFileIfChanged(path, []byte("two")); err != nil {
+			t.Fatal(err)
+		}
+		checkDir(t, "two")
+	})
+
+	t.Run("unchanged", func(t *testing.T) {
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeFileIfChanged(path, []byte("two")); err != nil {
+			t.Fatal(err)
+		}
+		checkDir(t, "two")
+		after, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !after.ModTime().Equal(before.ModTime()) {
+			t.Error("file with unchanged contents was rewritten")
+		}
+	})
+}
 
 func TestExtractLicense(t *testing.T) {
 	testCases := []struct {
