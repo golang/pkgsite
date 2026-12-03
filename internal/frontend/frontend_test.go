@@ -19,6 +19,7 @@ import (
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/api"
 	"golang.org/x/pkgsite/internal/testing/fakedatasource"
+	"golang.org/x/pkgsite/internal/testing/sample"
 	"golang.org/x/pkgsite/static"
 	thirdparty "golang.org/x/pkgsite/third_party"
 )
@@ -460,6 +461,206 @@ func TestAPIUnknownEndpoint(t *testing.T) {
 			}
 			if !strings.Contains(strings.ToLower(bodyErr.Message), "unknown") {
 				t.Errorf("%s %q error message = %q, want substring 'unknown'", tc.method, tc.path, bodyErr.Message)
+			}
+		})
+	}
+}
+
+func TestDeprecatedPackageBanner(t *testing.T) {
+	tests := []struct {
+		name              string
+		pkgName           string
+		modDeprecated     bool
+		modDepComment     string
+		isRedistributable bool
+		src               string
+		wantBanner        bool
+		wantSubstrings    []string
+		notWantSubstrings []string
+	}{
+		{
+			name:              "deprecated package in non-deprecated module",
+			pkgName:           "old",
+			isRedistributable: true,
+			src: `// Package old is deprecated.
+//
+// Deprecated: Use [io] instead.
+package old
+
+import _ "io"
+
+func F() {}
+`,
+			wantBanner:     true,
+			wantSubstrings: []string{"go-Message go-Message--warning", "<strong>Deprecated</strong><strong>:</strong>", `Use <a href="/io">io</a> instead.`},
+		},
+		{
+			name:              "deprecated module with empty notice",
+			pkgName:           "active",
+			modDeprecated:     true,
+			modDepComment:     "",
+			isRedistributable: true,
+			src: `// Package active is in a deprecated module.
+package active
+
+func F() {}
+`,
+			wantBanner:        true,
+			wantSubstrings:    []string{"go-Message go-Message--warning", "<strong>Deprecated</strong>"},
+			notWantSubstrings: []string{"<strong>Deprecated</strong><strong>:</strong>"},
+		},
+		{
+			name:              "bare Deprecated line in package doc is not deprecated",
+			pkgName:           "old",
+			isRedistributable: true,
+			src: `// Package old has a bare Deprecated line.
+//
+// Deprecated: 
+package old
+
+func F() {}
+`,
+			wantBanner: false,
+		},
+		{
+			name:              "non-deprecated package in non-deprecated module",
+			pkgName:           "active",
+			isRedistributable: true,
+			src: `// Package active is not deprecated.
+package active
+
+func F() {}
+`,
+			wantBanner: false,
+		},
+		{
+			name:              "deprecated module with non-deprecated package",
+			pkgName:           "active",
+			modDeprecated:     true,
+			modDepComment:     "use v2",
+			isRedistributable: true,
+			src: `// Package active is in a deprecated module.
+package active
+
+func F() {}
+`,
+			wantBanner:     true,
+			wantSubstrings: []string{"go-Message go-Message--warning", "<strong>Deprecated</strong><strong>:</strong>", "use v2"},
+		},
+		{
+			name:              "both module and package deprecated shows module notice",
+			pkgName:           "old",
+			modDeprecated:     true,
+			modDepComment:     "module notice",
+			isRedistributable: true,
+			src: `// Package old is deprecated.
+//
+// Deprecated: package notice
+package old
+
+func F() {}
+`,
+			wantBanner:     true,
+			wantSubstrings: []string{"go-Message go-Message--warning", "module notice"},
+		},
+		{
+			name:              "non-redistributable deprecated package hides package banner",
+			pkgName:           "old",
+			isRedistributable: false,
+			src: `// Package old is deprecated.
+//
+// Deprecated: secret notice
+package old
+
+func F() {}
+`,
+			wantBanner:        false,
+			notWantSubstrings: []string{"secret notice"},
+		},
+		{
+			name:              "deprecated command",
+			pkgName:           "main",
+			isRedistributable: true,
+			src: `// Command tool is deprecated.
+//
+// Deprecated: Use newtool instead.
+package main
+
+func main() {}
+`,
+			wantBanner:     true,
+			wantSubstrings: []string{"go-Message go-Message--warning", "Use newtool instead."},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fds := fakedatasource.New()
+			mod := sample.Module("example.com/mod", "v1.0.0", "pkg")
+			mod.Deprecated = tt.modDeprecated
+			mod.DeprecationComment = tt.modDepComment
+			mod.IsRedistributable = tt.isRedistributable
+
+			docPkg := parseTestPackage(t, map[string]string{"doc.go": tt.src})
+			srcBytes, err := docPkg.Encode(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, u := range mod.Units {
+				u.Deprecated = tt.modDeprecated
+				u.DeprecationComment = tt.modDepComment
+				u.IsRedistributable = tt.isRedistributable
+				if u.Path == "example.com/mod/pkg" {
+					u.Name = tt.pkgName
+					u.Documentation = []*internal.Documentation{{
+						GOOS:     internal.All,
+						GOARCH:   internal.All,
+						Synopsis: "synopsis",
+						Source:   srcBytes,
+					}}
+				}
+			}
+			fds.MustInsertModule(t, mod)
+
+			s, err := NewServer(ServerConfig{
+				DataSourceGetter: func(context.Context) internal.DataSource { return fds },
+				TemplateFS:       template.TrustedFSFromEmbed(static.FS),
+				StaticFS:         static.FS,
+				ThirdPartyFS:     thirdparty.FS,
+				HTTPClient: &http.Client{
+					Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+						return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+					}),
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mux := http.NewServeMux()
+			s.Install(mux.Handle, nil, nil)
+
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, httptest.NewRequest("GET", "/example.com/mod/pkg", nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("GET /example.com/mod/pkg: status = %d, want %d\n%s", w.Code, http.StatusOK, w.Body.String())
+			}
+			body := w.Body.String()
+			gotBanner := strings.Contains(body, "go-Message go-Message--warning")
+			if gotBanner != tt.wantBanner {
+				t.Errorf("warning banner present = %t, want %t", gotBanner, tt.wantBanner)
+			}
+			if tt.wantBanner && strings.Count(body, "go-Message go-Message--warning") != 1 {
+				t.Errorf("got %d warning banners, want 1", strings.Count(body, "go-Message go-Message--warning"))
+			}
+			for _, sub := range tt.wantSubstrings {
+				if !strings.Contains(body, sub) {
+					t.Errorf("body missing %q", sub)
+				}
+			}
+			for _, sub := range tt.notWantSubstrings {
+				if strings.Contains(body, sub) {
+					t.Errorf("body unexpectedly contains %q", sub)
+				}
 			}
 		})
 	}

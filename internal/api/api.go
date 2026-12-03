@@ -990,6 +990,8 @@ func unitToPackage(unit *internal.Unit, params PackageParams) (*Package, error) 
 		})
 	}
 
+	// TODO(jba): report whether the package is deprecated (its doc comment
+	// has a "Deprecated:" paragraph), as the unit page banner does.
 	return &Package{
 		ModulePath:        unit.ModulePath,
 		Version:           unit.Version,

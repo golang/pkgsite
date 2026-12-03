@@ -107,6 +107,14 @@ type MainDetails struct {
 
 	// IsRedistributable is whether the unit is redistributable.
 	IsRedistributable bool
+
+	// PackageDeprecated reports whether the package is marked deprecated
+	// in its package doc comment.
+	PackageDeprecated bool
+
+	// PackageDeprecationComment is the inline HTML deprecation notice from
+	// the package doc comment, if any.
+	PackageDeprecationComment safehtml.HTML
 }
 
 // File is a source file for a package.
@@ -205,35 +213,45 @@ func fetchMainDetails(ctx context.Context, ds internal.DataSource, um *internal.
 	}
 	isTaggedVersion := versionType != version.TypePseudo
 	isStableVersion := semver.Major(um.Version) != "v0" && versionType == version.TypeRelease
+	var (
+		pkgDeprecated         bool
+		pkgDeprecationComment safehtml.HTML
+	)
+	if unit.IsRedistributable {
+		pkgDeprecated = docParts.Deprecated
+		pkgDeprecationComment = docParts.DeprecationComment
+	}
 	pr := message.NewPrinter(language.English)
 	return &MainDetails{
-		ExpandReadme:       expandReadme,
-		Directories:        unitDirectories(append(subdirectories, nestedModules...)),
-		Licenses:           transformLicenseMetadata(unit.Licenses),
-		CommitTime:         absoluteTime(um.CommitTime),
-		Readme:             readme.HTML,
-		ReadmeOutline:      readme.Outline,
-		ReadmeLinks:        readme.Links,
-		DocLinks:           docLinks,
-		ModuleReadmeLinks:  modLinks,
-		DocOutline:         docParts.Outline,
-		DocBody:            docParts.Body,
-		DocSynopsis:        synopsis,
-		GOOS:               goos,
-		GOARCH:             goarch,
-		BuildContexts:      buildContexts,
-		SourceFiles:        files,
-		RepositoryURL:      um.SourceInfo.RepoURL(),
-		SourceURL:          um.SourceInfo.DirectoryURL(internal.Suffix(um.Path, um.ModulePath)),
-		MobileOutline:      docParts.MobileOutline,
-		NumImports:         pr.Sprint(unit.NumImports),
-		ImportedByPackages: importedByDisplay(pr, "package", unit.NumImportedBy),
-		ImportedByModules:  importedByDisplay(pr, "module", unit.NumImportedByModules),
-		IsPackage:          unit.IsPackage(),
-		ModFileURL:         um.SourceInfo.ModuleURL() + "/go.mod",
-		IsTaggedVersion:    isTaggedVersion,
-		IsStableVersion:    isStableVersion,
-		IsRedistributable:  unit.IsRedistributable,
+		ExpandReadme:              expandReadme,
+		Directories:               unitDirectories(append(subdirectories, nestedModules...)),
+		Licenses:                  transformLicenseMetadata(unit.Licenses),
+		CommitTime:                absoluteTime(um.CommitTime),
+		Readme:                    readme.HTML,
+		ReadmeOutline:             readme.Outline,
+		ReadmeLinks:               readme.Links,
+		DocLinks:                  docLinks,
+		ModuleReadmeLinks:         modLinks,
+		DocOutline:                docParts.Outline,
+		DocBody:                   docParts.Body,
+		DocSynopsis:               synopsis,
+		GOOS:                      goos,
+		GOARCH:                    goarch,
+		BuildContexts:             buildContexts,
+		SourceFiles:               files,
+		RepositoryURL:             um.SourceInfo.RepoURL(),
+		SourceURL:                 um.SourceInfo.DirectoryURL(internal.Suffix(um.Path, um.ModulePath)),
+		MobileOutline:             docParts.MobileOutline,
+		NumImports:                pr.Sprint(unit.NumImports),
+		ImportedByPackages:        importedByDisplay(pr, "package", unit.NumImportedBy),
+		ImportedByModules:         importedByDisplay(pr, "module", unit.NumImportedByModules),
+		IsPackage:                 unit.IsPackage(),
+		ModFileURL:                um.SourceInfo.ModuleURL() + "/go.mod",
+		IsTaggedVersion:           isTaggedVersion,
+		IsStableVersion:           isStableVersion,
+		IsRedistributable:         unit.IsRedistributable,
+		PackageDeprecated:         pkgDeprecated,
+		PackageDeprecationComment: pkgDeprecationComment,
 	}, nil
 }
 

@@ -273,7 +273,7 @@
         </details>
     {{end}}
   {{- end -}}
-  {{- if .Unit.Deprecated -}}
+  {{- if .Deprecated -}}
     <div class="go-Message go-Message--warning">
       <img
         class="go-Icon"
@@ -282,8 +282,8 @@
         src="/static/shared/icon/alert_gm_grey_24dp.svg"
         alt="Warning"
       />&nbsp; <strong>Deprecated</strong>
-      {{- with .Unit.DeprecationComment -}}
-        <strong>:</strong>&nbsp;{{.}}
+      {{- if .DeprecationComment.String -}}
+        <strong>:</strong>&nbsp;{{.DeprecationComment}}
       {{- end -}}
     </div>
   {{- end -}}

@@ -110,6 +110,13 @@ type UnitPage struct {
 	// IsGoProject is true if the package is from the standard library or a
 	// golang.org sub-repository.
 	IsGoProject bool
+
+	// Deprecated indicates whether the module or package is deprecated.
+	Deprecated bool
+
+	// DeprecationComment is the inline HTML deprecation notice to display
+	// in the warning banner, if any.
+	DeprecationComment safehtml.HTML
 }
 
 // serveUnitPage serves a unit page for a path.
@@ -251,6 +258,16 @@ func (s *Server) serveUnitPage(ctx context.Context, w http.ResponseWriter, r *ht
 	main, ok := d.(*MainDetails)
 	if ok {
 		page.MetaDescription = metaDescription(main.DocSynopsis)
+	}
+	// Show the deprecation banner if the module or package is deprecated.
+	// Module deprecation takes precedence over package deprecation so that
+	// at most one banner is displayed.
+	if um.Deprecated {
+		page.Deprecated = true
+		page.DeprecationComment = safehtml.HTMLEscaped(um.DeprecationComment)
+	} else if ok && main.PackageDeprecated {
+		page.Deprecated = true
+		page.DeprecationComment = main.PackageDeprecationComment
 	}
 
 	if !s.goDocMode {

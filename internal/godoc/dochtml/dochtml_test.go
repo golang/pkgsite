@@ -92,6 +92,108 @@ func TestRenderDeprecated(t *testing.T) {
 	compareWithGolden(t, parts, "deprecated-on", *update)
 }
 
+func TestRenderDeprecatedPackage(t *testing.T) {
+	LoadTemplates(templateFS)
+
+	tests := []struct {
+		name           string
+		src            string
+		wantDeprecated bool
+		wantComment    string
+	}{
+		{
+			name: "deprecated package with doc links",
+			src: `// Package old implements legacy utilities.
+//
+// Deprecated: Use [io] or [os] instead.
+package old
+
+import (
+	_ "io"
+	_ "os"
+)
+
+func F() {}
+`,
+			wantDeprecated: true,
+			wantComment:    `Use <a href="/io">io</a> or <a href="/os">os</a> instead.`,
+		},
+		{
+			name: "bare Deprecated line in source is not deprecated",
+			src: `// Package old has a bare Deprecated line.
+//
+// Deprecated: 
+package old
+
+func F() {}
+`,
+			wantDeprecated: false,
+			wantComment:    "",
+		},
+		{
+			name: "deprecated command",
+			src: `// Command oldtool is deprecated.
+//
+// Deprecated: Use newtool instead.
+package main
+
+func main() {}
+`,
+			wantDeprecated: true,
+			wantComment:    "Use newtool instead.",
+		},
+		{
+			name: "non-deprecated package",
+			src: `// Package current is active.
+// Deprecated: not a new paragraph.
+package current
+
+func F() {}
+`,
+			wantDeprecated: false,
+			wantComment:    "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			f, err := parser.ParseFile(fset, "doc.go", tt.src, parser.ParseComments)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := doc.NewFromFiles(fset, []*ast.File{f}, "example.com/module/old")
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts, err := Render(t.Context(), fset, d, testRenderOptions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parts.Deprecated != tt.wantDeprecated {
+				t.Errorf("Deprecated = %t, want %t", parts.Deprecated, tt.wantDeprecated)
+			}
+			if diff := cmp.Diff(tt.wantComment, parts.DeprecationComment.String()); diff != "" {
+				t.Errorf("DeprecationComment mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	t.Run("raw empty deprecation notice", func(t *testing.T) {
+		d := &doc.Package{Name: "old", Doc: "Deprecated: \n"}
+		parts, err := Render(t.Context(), token.NewFileSet(), d, testRenderOptions)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !parts.Deprecated {
+			t.Error("Deprecated = false, want true")
+		}
+		if got := parts.DeprecationComment.String(); got != "" {
+			t.Errorf("DeprecationComment = %q, want empty", got)
+		}
+	})
+}
+
 func compareWithGolden(t *testing.T, parts *Parts, name string, update bool) {
 	got := fmt.Sprintf("%s\n----\n%s\n----\n%s\n", parts.Body, parts.Outline, parts.MobileOutline)
 	// Remove blank lines and whitespace around lines.

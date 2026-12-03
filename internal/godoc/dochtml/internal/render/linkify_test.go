@@ -613,3 +613,82 @@ func TestAddHeading(t *testing.T) {
 		t.Errorf("got %v, want %v", hs.headings, want)
 	}
 }
+
+func TestDeprecationHTML(t *testing.T) {
+	ctx := context.Background()
+	r := New(ctx, nil, pkgTime, nil)
+
+	tests := []struct {
+		name   string
+		doc    string
+		notice string
+		want   string
+	}{
+		{
+			name:   "plain text",
+			doc:    "Package foo does foo.\n\nDeprecated: Use bar instead.\n",
+			notice: "Use bar instead.",
+			want:   "Use bar instead.",
+		},
+		{
+			name: "multiline with doc links and url",
+			doc: `Package ioutil implements I/O utilities.
+
+Deprecated: As of Go 1.16, the same functionality is now provided
+by package [io] or package [os]. See https://go.dev/doc/go1.16 for details.
+`,
+			notice: "As of Go 1.16, the same functionality is now provided\nby package [io] or package [os]. See https://go.dev/doc/go1.16 for details.",
+			want:   "As of Go 1.16, the same functionality is now provided\nby package <a href=\"/io\">io</a> or package <a href=\"/os\">os</a>. See <a href=\"https://go.dev/doc/go1.16\">https://go.dev/doc/go1.16</a> for details.",
+		},
+		{
+			name:   "doc link immediately after prefix",
+			doc:    "Deprecated: [io] replaces this package.\n",
+			notice: "[io] replaces this package.",
+			want:   `<a href="/io">io</a> replaces this package.`,
+		},
+		{
+			name: "link definition elsewhere in doc",
+			doc: `Package foo does foo.
+
+Deprecated: See the [migration guide].
+
+[migration guide]: https://example.com/migrate
+`,
+			notice: "See the [migration guide].",
+			want:   `See the <a href="https://example.com/migrate">migration guide</a>.`,
+		},
+		{
+			name:   "empty notice",
+			doc:    "Deprecated: \n",
+			notice: "",
+			want:   "",
+		},
+		{
+			name:   "indented block comment",
+			doc:    "\tPackage p does p.\n\n\tDeprecated: use [io] instead.\n\tSecond line.\n",
+			notice: "use [io] instead.\nSecond line.",
+			want:   "use <a href=\"/io\">io</a> instead.\nSecond line.",
+		},
+		{
+			name:   "multiple deprecated paragraphs uses first",
+			doc:    "Deprecated: first.\n\nDeprecated: second.\n",
+			notice: "first.",
+			want:   "first.",
+		},
+		{
+			name:   "html is escaped",
+			doc:    "Deprecated: don't use <script>alert(1)</script>.\n",
+			notice: "don't use <script>alert(1)</script>.",
+			want:   "don&#39;t use &lt;script&gt;alert(1)&lt;/script&gt;.",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := r.DeprecationHTML(tt.doc, tt.notice).String()
+			if diff := cmp.Diff(tt.want, got); diff != "" {
+				t.Errorf("DeprecationHTML mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}

@@ -6,6 +6,8 @@ package godoc
 
 import (
 	"context"
+	"go/parser"
+	"go/token"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -189,5 +191,38 @@ func TestCleanImports(t *testing.T) {
 		if !cmp.Equal(got, test.want) {
 			t.Errorf("%v: got %v, want %v", test.in, got, test.want)
 		}
+	}
+}
+
+func TestRenderDeprecatedPackageTooLarge(t *testing.T) {
+	dochtml.LoadTemplates(templateFS)
+	orig := MaxDocumentationHTML
+	MaxDocumentationHTML = 10
+	t.Cleanup(func() { MaxDocumentationHTML = orig })
+
+	fset := token.NewFileSet()
+	src := `// Package big is deprecated.
+//
+// Deprecated: Use small instead.
+package big
+
+func F() {}
+`
+	f, err := parser.ParseFile(fset, "big.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewPackage(fset, nil)
+	p.AddFile(f, false)
+	mi := &ModuleInfo{ModulePath: "example.com/m", ResolvedVersion: "v1.0.0"}
+	parts, err := p.Render(t.Context(), "big", nil, mi, nil, internal.BuildContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !parts.Deprecated {
+		t.Error("Deprecated = false, want true")
+	}
+	if got, want := parts.DeprecationComment.String(), "Use small instead."; got != want {
+		t.Errorf("DeprecationComment = %q, want %q", got, want)
 	}
 }

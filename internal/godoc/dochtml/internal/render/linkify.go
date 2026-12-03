@@ -132,6 +132,42 @@ func (r *Renderer) formatDocHTML(text string, decl ast.Decl, extractLinks bool) 
 	return h
 }
 
+// DeprecationHTML formats the deprecation notice in doc as inline HTML
+// (without a wrapping <p> tag), resolving doc links and link definitions
+// against doc. notice should be the text returned by dochtml.Deprecated(doc).
+func (r *Renderer) DeprecationHTML(doc, notice string) safe.HTML {
+	notice = strings.TrimSpace(notice)
+	if notice == "" {
+		return safe.HTML{}
+	}
+	// Parse all of doc and find the deprecation paragraph in it, instead of
+	// parsing only the notice returned by dochtml.Deprecated. Parsing just
+	// the notice would lose link definitions elsewhere in the package doc.
+	parsed := r.commentParser.Parse(doc)
+	for _, b := range parsed.Content {
+		p, ok := b.(*comment.Paragraph)
+		if !ok || len(p.Text) == 0 {
+			continue
+		}
+		plain, ok := p.Text[0].(comment.Plain)
+		if !ok {
+			continue
+		}
+		rest, ok := strings.CutPrefix(string(plain), "Deprecated: ")
+		if !ok {
+			continue
+		}
+		rest = strings.TrimLeft(rest, " \t")
+		ts := make([]comment.Text, 0, len(p.Text))
+		if rest != "" {
+			ts = append(ts, comment.Plain(rest))
+		}
+		ts = append(ts, p.Text[1:]...)
+		return r.textsToHTML(ts)
+	}
+	return safe.HTMLEscaped(notice)
+}
+
 // removeLinks removes the "Links" section from doc.
 // Pkgsite has a convention where a "Links" heading in a doc comment provides links
 // that are rendered in a separate place in the UI.

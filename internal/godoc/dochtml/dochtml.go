@@ -80,10 +80,12 @@ type TemplateData struct {
 
 // Parts contains HTML for each part of the documentation.
 type Parts struct {
-	Body          safehtml.HTML // main body of doc
-	Outline       safehtml.HTML // outline for large screens
-	MobileOutline safehtml.HTML // outline for mobile
-	Links         []render.Link // "Links" section of package doc
+	Body               safehtml.HTML // main body of doc
+	Outline            safehtml.HTML // outline for large screens
+	MobileOutline      safehtml.HTML // outline for mobile
+	Links              []render.Link // "Links" section of package doc
+	Deprecated         bool          // whether the package is deprecated
+	DeprecationComment safehtml.HTML // inline HTML of the package deprecation notice, if any
 }
 
 // Render renders package documentation HTML for the
@@ -99,7 +101,7 @@ func Render(ctx context.Context, fset *token.FileSet, p *doc.Package, opt Render
 		opt.Limit = 10 * megabyte
 	}
 
-	funcs, data, links := renderInfo(ctx, fset, p, opt)
+	funcs, data, r := renderInfo(ctx, fset, p, opt)
 	p = data.Package
 	if docIsEmpty(p) {
 		return &Parts{}, nil
@@ -115,13 +117,20 @@ func Render(ctx context.Context, fset *token.FileSet, p *doc.Package, opt Render
 		return html
 	}
 
+	notice, deprecated := Deprecated(p.Doc)
+	var depComment safehtml.HTML
+	if deprecated {
+		depComment = r.DeprecationHTML(p.Doc, notice)
+	}
 	parts := &Parts{
 		Body:          exec(bodyTemplate),
 		Outline:       exec(outlineTemplate),
 		MobileOutline: exec(sidenavTemplate),
-		// links must be called after body, because the call to
+		// Links must be called after Body, because the call to
 		// render_doc_extract_links in body.tmpl creates the links.
-		Links: links(),
+		Links:              r.Links(),
+		Deprecated:         deprecated,
+		DeprecationComment: depComment,
 	}
 	if err != nil {
 		return nil, err
@@ -245,11 +254,10 @@ func docIsEmpty(p *doc.Package) bool {
 		len(p.Funcs) == 0
 }
 
-// renderInfo returns the functions and data needed to render the package documentation p.
+// renderInfo returns the functions, data, and renderer needed to render the package documentation p.
 // The first return value is a map of functions for the template that will be used for rendering.
-// The third return value is a function that will return all the links, which must only be called after
-// the doc is rendered.
-func renderInfo(ctx context.Context, fset *token.FileSet, p *doc.Package, opt RenderOptions) (template.FuncMap, TemplateData, func() []render.Link) {
+// The returned Renderer's Links method must only be called after the doc is rendered.
+func renderInfo(ctx context.Context, fset *token.FileSet, p *doc.Package, opt RenderOptions) (template.FuncMap, TemplateData, *render.Renderer) {
 	// Make a copy to avoid modifying caller's *doc.Package.
 	p2 := *p
 	p = &p2
@@ -318,7 +326,7 @@ func renderInfo(ctx context.Context, fset *token.FileSet, p *doc.Package, opt Re
 		NoteHeaders: buildNoteHeaders(p.Notes),
 	}
 	data.Consts, data.Vars, data.Funcs, data.Types = packageToItems(p, examples.Map)
-	return funcs, data, r.Links
+	return funcs, data, r
 }
 
 // executeToHTMLWithLimit executes tmpl on data and returns the result as a safehtml.HTML.

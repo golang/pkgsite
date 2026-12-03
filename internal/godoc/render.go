@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/google/safehtml"
 	"github.com/google/safehtml/template"
 	"golang.org/x/mod/semver"
 	"golang.org/x/pkgsite/internal"
@@ -238,7 +239,12 @@ func (p *Package) Render(ctx context.Context, innerPath string,
 	opts := p.renderOptions(innerPath, sourceInfo, modInfo, nameToVersion, bc)
 	parts, err := dochtml.Render(ctx, p.Fset, d, opts)
 	if errors.Is(err, ErrTooLarge) {
-		return &dochtml.Parts{Body: template.MustParseAndExecuteToHTML(DocTooLargeReplacement)}, nil
+		notice, deprecated := dochtml.Deprecated(d.Doc)
+		return &dochtml.Parts{
+			Body:               template.MustParseAndExecuteToHTML(DocTooLargeReplacement),
+			Deprecated:         deprecated,
+			DeprecationComment: safehtml.HTMLEscaped(strings.TrimSpace(notice)),
+		}, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("dochtml.Render: %v", err)
