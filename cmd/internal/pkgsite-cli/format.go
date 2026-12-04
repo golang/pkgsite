@@ -71,6 +71,14 @@ func formatPackage(w io.Writer, r packageResult) {
 		formatLicenses(w, p.Licenses)
 	}
 
+	if len(p.Evals) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "Evals:")
+		for _, e := range p.Evals {
+			fmt.Fprintf(w, "  %s: %s\n", e.Name, e.Value)
+		}
+	}
+
 	if r.Symbols != nil && len(r.Symbols.Items) > 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "Symbols:")

@@ -703,11 +703,11 @@ func (w linkHeaderWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-// detailLinkHeader returns the Link header for unit pages. The homepage and
-// the evals tab have no API equivalent.
+// detailLinkHeader returns the Link header for unit pages. The homepage has no
+// API equivalent.
 func detailLinkHeader(r *http.Request) string {
 	if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
-		r.URL.Path == "/" || unitTab(r) == tabEvals {
+		r.URL.Path == "/" {
 		return ""
 	}
 	return apiDiscoveryLinkHeader

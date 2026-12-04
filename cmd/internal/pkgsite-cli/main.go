@@ -84,6 +84,13 @@ When using -json, the output is a JSON object with the following structure:
         Imports           []string          // imports (with -imports)
         Licenses          []License         // licenses (with -licenses)
         ImportedByCounts  *ImportedByCounts // number of importers (with -imported-by-counts)
+        Evals             []Eval            // quality evaluations (with -evals)
+    }
+
+    type Eval struct {
+        Name        string
+        Description string
+        Value       string
     }
 
     type ImportedByCounts struct {

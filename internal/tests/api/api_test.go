@@ -24,6 +24,7 @@ import (
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/api"
 	"golang.org/x/pkgsite/internal/derrors"
+	"golang.org/x/pkgsite/internal/evals"
 	"golang.org/x/pkgsite/internal/log"
 	"golang.org/x/pkgsite/internal/postgres"
 	"golang.org/x/pkgsite/internal/testing/fakedatasource"
@@ -199,6 +200,21 @@ func testServePackage(t *testing.T, ds internal.TestingDataSource) {
             // Output: hello
         }`),
 		)))
+
+	// Breaking release module for evals test.
+	miBrk1 := modinfo("example.com/brk", "v1.0.0")
+	miBrk1.LatestVersion = "v1.1.0"
+	ds.MustInsertModule(t, module(t, miBrk1,
+		unit("p", sample.Documentation("linux", "amd64", "package p\nfunc Gone() {}\n"))))
+	ds.MustInsertModule(t, module(t, modinfo("example.com/brk", "v1.1.0"),
+		unit("p", sample.Documentation("linux", "amd64", "package p\n"))))
+
+	// A directory: a unit that is not a package. The DB requires every module
+	// to have at least one package, so put one below the directory.
+	udir := unit("dir")
+	mdir := module(t, modinfo("example.com/nopkg", version), udir, unit("dir/pkg"))
+	udir.Name = ""
+	ds.MustInsertModule(t, mdir)
 
 	// Deprecation.
 	// The fake data source uses ModuleInfo.Deprecated, but the DB
@@ -547,6 +563,119 @@ func testServePackage(t *testing.T, ds internal.TestingDataSource) {
 				ImportedByCounts: &api.ImportedByCounts{
 					Packages: -1,
 					Modules:  -1,
+				},
+			},
+		},
+		{
+			name:       "evals",
+			url:        "/v1/package/example.com/pkg?version=v1.2.3&evals=true",
+			wantStatus: http.StatusOK,
+			want: &api.Package{
+				PackageInfo: api.PackageInfo{
+					Path:              "example.com/pkg",
+					Name:              "pkg",
+					IsRedistributable: true,
+					Synopsis:          "This is a package synopsis for GOOS=linux, GOARCH=amd64",
+				},
+				ModulePath: "example.com",
+				Version:    "v1.2.3",
+				IsLatest:   false,
+				GOOS:       "linux",
+				GOARCH:     "amd64",
+				Evals: []api.Eval{
+					{Name: evals.License.Name, Description: evals.License.APIDescription, Value: "redistributable license"},
+					{Name: evals.ModuleVersion.Name, Description: evals.ModuleVersion.APIDescription, Value: "tagged, stable"},
+					{Name: evals.DocCoverage.Name, Description: evals.DocCoverage.APIDescription, Value: "10%"},
+					{Name: evals.ImporterRank.Name, Description: evals.ImporterRank.APIDescription, Value: "1"},
+					{Name: evals.BreakingReleases.Name, Description: evals.BreakingReleases.APIDescription, Value: "0 of 1"},
+					{Name: evals.DownloadRank.Name, Description: evals.DownloadRank.APIDescription, Value: "unknown"},
+				},
+			},
+		},
+		{
+			name:       "evals with licenses, imported-by-counts, and doc",
+			url:        "/v1/package/example.com/pkg?version=v1.2.3&evals=true&licenses=true&imported-by-counts=true&doc=text",
+			wantStatus: http.StatusOK,
+			want: &api.Package{
+				PackageInfo: api.PackageInfo{
+					Path:              "example.com/pkg",
+					Name:              "pkg",
+					IsRedistributable: true,
+					Synopsis:          "This is a package synopsis for GOOS=linux, GOARCH=amd64",
+				},
+				ModulePath: "example.com",
+				Version:    "v1.2.3",
+				IsLatest:   false,
+				GOOS:       "linux",
+				GOARCH:     "amd64",
+				Docs:       "package p\n\nPackage p is a package.\n\n# Links\n\n- pkg.go.dev, https://pkg.go.dev\n\nVARIABLES\n\nvar V int\n\n",
+				Licenses: []api.License{
+					{
+						Types:    []string{sample.LicenseType},
+						FilePath: sample.LicenseFilePath,
+						Contents: "Lorem Ipsum",
+					},
+				},
+				ImportedByCounts: &api.ImportedByCounts{
+					Packages: 3,
+					Modules:  2,
+				},
+				Evals: []api.Eval{
+					{Name: evals.License.Name, Description: evals.License.APIDescription, Value: "redistributable license"},
+					{Name: evals.ModuleVersion.Name, Description: evals.ModuleVersion.APIDescription, Value: "tagged, stable"},
+					{Name: evals.DocCoverage.Name, Description: evals.DocCoverage.APIDescription, Value: "10%"},
+					{Name: evals.ImporterRank.Name, Description: evals.ImporterRank.APIDescription, Value: "1"},
+					{Name: evals.BreakingReleases.Name, Description: evals.BreakingReleases.APIDescription, Value: "0 of 1"},
+					{Name: evals.DownloadRank.Name, Description: evals.DownloadRank.APIDescription, Value: "unknown"},
+				},
+			},
+		},
+		{
+			name:       "evals with breaking release",
+			url:        "/v1/package/example.com/brk/p?version=v1.1.0&evals=true",
+			wantStatus: http.StatusOK,
+			want: &api.Package{
+				PackageInfo: api.PackageInfo{
+					Path:              "example.com/brk/p",
+					Name:              "p",
+					IsRedistributable: true,
+					Synopsis:          "This is a package synopsis for GOOS=linux, GOARCH=amd64",
+				},
+				ModulePath: "example.com/brk",
+				Version:    "v1.1.0",
+				IsLatest:   true,
+				GOOS:       "linux",
+				GOARCH:     "amd64",
+				Evals: []api.Eval{
+					{Name: evals.License.Name, Description: evals.License.APIDescription, Value: "redistributable license"},
+					{Name: evals.ModuleVersion.Name, Description: evals.ModuleVersion.APIDescription, Value: "tagged, stable"},
+					{Name: evals.DocCoverage.Name, Description: evals.DocCoverage.APIDescription, Value: "no comments"},
+					{Name: evals.ImporterRank.Name, Description: evals.ImporterRank.APIDescription, Value: "no importers"},
+					{Name: evals.BreakingReleases.Name, Description: evals.BreakingReleases.APIDescription, Value: "1 of 1"},
+					{Name: evals.DownloadRank.Name, Description: evals.DownloadRank.APIDescription, Value: "unknown"},
+				},
+			},
+		},
+		{
+			name:       "evals for a non-package unit",
+			url:        "/v1/package/example.com/nopkg/dir?version=v1.2.3&evals=true",
+			wantStatus: http.StatusOK,
+			want: &api.Package{
+				PackageInfo: api.PackageInfo{
+					Path:              "example.com/nopkg/dir",
+					IsRedistributable: true,
+				},
+				ModulePath: "example.com/nopkg",
+				Version:    "v1.2.3",
+				IsLatest:   true,
+				// A directory has no documentation, importers or API.
+				Evals: []api.Eval{
+					{Name: evals.License.Name, Description: evals.License.APIDescription, Value: "redistributable license"},
+					{Name: evals.ModuleVersion.Name, Description: evals.ModuleVersion.APIDescription, Value: "tagged, stable"},
+					{Name: evals.DocCoverage.Name, Description: evals.DocCoverage.APIDescription, Value: "no comments"},
+					{Name: evals.ImporterRank.Name, Description: evals.ImporterRank.APIDescription, Value: "unknown"},
+					{Name: evals.BreakingReleases.Name, Description: evals.BreakingReleases.APIDescription, Value: "not applicable"},
+					{Name: evals.DownloadRank.Name, Description: evals.DownloadRank.APIDescription, Value: "unknown"},
 				},
 			},
 		},

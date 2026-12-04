@@ -51,6 +51,10 @@ func TestFormatPackageWithExtras(t *testing.T) {
 			Imports:          []string{"fmt", "strings"},
 			Licenses:         []client.License{{Types: []string{"MIT"}, FilePath: "LICENSE"}},
 			ImportedByCounts: &client.ImportedByCounts{Packages: 5, Modules: 2},
+			Evals: []client.Eval{
+				{Name: "license", Value: "redistributable license"},
+				{Name: "importerRank", Value: "12"},
+			},
 		},
 		Symbols: &client.PaginatedResponse[client.Symbol]{
 			Items: []client.Symbol{
@@ -72,6 +76,9 @@ func TestFormatPackageWithExtras(t *testing.T) {
 		"  fmt",
 		"Licenses:",
 		"  MIT (LICENSE)",
+		"Evals:",
+		"  license: redistributable license",
+		"  importerRank: 12",
 		"Symbols:",
 		"  func New() *Bar",
 		"Imported by:",

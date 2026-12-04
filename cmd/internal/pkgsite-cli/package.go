@@ -40,6 +40,7 @@ func runPackage(fs *flag.FlagSet, p *packageFlags, stdout, stderr io.Writer) int
 		GOOS:             p.goos,
 		GOARCH:           p.goarch,
 		ImportedByCounts: p.importedByCounts,
+		Evals:            p.evals,
 	})
 	if err != nil {
 		handleErr(stdout, stderr, err, p.jsonOut)
@@ -134,6 +135,7 @@ type packageFlags struct {
 	importedBy       bool
 	symbols          bool
 	licenses         bool
+	evals            bool
 	module           string
 	goos             string
 	goarch           string
@@ -150,6 +152,7 @@ func (f *packageFlags) register(fs *flag.FlagSet) {
 	fs.BoolVar(&f.importedBy, "imported-by", false, "list reverse dependencies")
 	fs.BoolVar(&f.symbols, "symbols", false, "list exported symbols")
 	fs.BoolVar(&f.licenses, "licenses", false, "show license information")
+	fs.BoolVar(&f.evals, "evals", false, "show quality evaluations")
 	fs.StringVar(&f.module, "module", "", "disambiguate module path")
 	fs.StringVar(&f.goos, "goos", "", "target GOOS")
 	fs.StringVar(&f.goarch, "goarch", "", "target GOARCH")

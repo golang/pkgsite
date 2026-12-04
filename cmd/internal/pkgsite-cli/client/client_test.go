@@ -71,6 +71,9 @@ func TestGetPackageWithFlags(t *testing.T) {
 		if got := q.Get("imported-by-counts"); got != "true" {
 			t.Errorf("imported-by-counts = %q, want true", got)
 		}
+		if got := q.Get("evals"); got != "true" {
+			t.Errorf("evals = %q, want true", got)
+		}
 		json.NewEncoder(w).Encode(Package{
 			PackageInfo: PackageInfo{
 				Path: "github.com/foo/bar/pkg",
@@ -78,6 +81,7 @@ func TestGetPackageWithFlags(t *testing.T) {
 			Docs:             "# package pkg",
 			Imports:          []string{"fmt", "strings"},
 			ImportedByCounts: &ImportedByCounts{Packages: 5, Modules: 2},
+			Evals:            []Eval{{Name: "license", Description: "desc", Value: "no license"}},
 		})
 	}))
 	defer srv.Close()
@@ -92,6 +96,7 @@ func TestGetPackageWithFlags(t *testing.T) {
 		Licenses:         true,
 		Module:           "github.com/foo/bar",
 		ImportedByCounts: true,
+		Evals:            true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -105,6 +110,10 @@ func TestGetPackageWithFlags(t *testing.T) {
 	wantCounts := ImportedByCounts{Packages: 5, Modules: 2}
 	if resp.ImportedByCounts == nil || *resp.ImportedByCounts != wantCounts {
 		t.Errorf("ImportedByCounts = %v, want %v", resp.ImportedByCounts, wantCounts)
+	}
+	wantEval := Eval{Name: "license", Description: "desc", Value: "no license"}
+	if len(resp.Evals) != 1 || resp.Evals[0] != wantEval {
+		t.Errorf("Evals = %v, want [%v]", resp.Evals, wantEval)
 	}
 }
 

@@ -32,7 +32,7 @@ import (
 
 // Type describes an evaluation signal.
 type Type struct {
-	Name           string // a stable name, independent of display
+	Name           string // a stable name for the API, independent of display
 	APIDescription string // description for the API, independent of display
 	Label          string // displayed on the page
 	Description    string // displayed from "?" icon

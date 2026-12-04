@@ -44,6 +44,8 @@ type PackageParams struct {
 	Licenses bool `form:"licenses"`
 	// Whether to include counts of packages and modules that are importers of this one.
 	ImportedByCounts bool `form:"imported-by-counts"`
+	// Whether to include quality evaluations for this package.
+	Evals bool `form:"evals"`
 }
 
 // SymbolsParams are query parameters for /v1/symbols/{path}.

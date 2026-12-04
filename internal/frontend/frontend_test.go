@@ -332,7 +332,7 @@ func TestAPIDiscoverability(t *testing.T) {
 		{"GET", "/example.com/pkg", apiDiscoveryLinkHeader},
 		{"HEAD", "/example.com/pkg", apiDiscoveryLinkHeader},
 		{"POST", "/example.com/pkg", ""},
-		{"GET", "/example.com/pkg?tab=evals", ""},
+		{"GET", "/example.com/pkg?tab=evals", apiDiscoveryLinkHeader},
 	}
 	for _, test := range tests {
 		for range 2 {
@@ -380,7 +380,9 @@ func TestUnitAPIURL(t *testing.T) {
 		{pkg, "latest", tabImportedBy, "/v1/imported-by/golang.org/x/sync/errgroup"},
 		{pkg, "v0.10.0", tabLicenses, "/v1/package/golang.org/x/sync/errgroup?licenses=true&version=v0.10.0"},
 		{pkg, "v2.2.2+incompatible", tabMain, "/v1/package/golang.org/x/sync/errgroup?doc=md&version=v2.2.2%2Bincompatible"},
-		{pkg, "latest", tabEvals, ""},
+		{pkg, "latest", tabEvals, "/v1/package/golang.org/x/sync/errgroup?evals=true"},
+		{pkg, "v0.10.0", tabEvals, "/v1/package/golang.org/x/sync/errgroup?evals=true&version=v0.10.0"},
+		{mod, "latest", tabEvals, ""},
 		{mod, "latest", tabMain, "/v1/packages/golang.org/x/mod"},
 		{mod, "latest", tabLicenses, "/v1/module/golang.org/x/mod?licenses=true"},
 		{mod, "v0.14.0", tabVersions, "/v1/versions/golang.org/x/mod"},

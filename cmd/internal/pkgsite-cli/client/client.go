@@ -221,6 +221,7 @@ type PackageOptions struct {
 	GOOS             string
 	GOARCH           string
 	ImportedByCounts bool
+	Evals            bool
 }
 
 // GetPackage fetches package information for the given path and version.
@@ -252,6 +253,9 @@ func (c *Client) GetPackage(ctx context.Context, path, version string, opts Pack
 	}
 	if opts.ImportedByCounts {
 		q.Set("imported-by-counts", "true")
+	}
+	if opts.Evals {
+		q.Set("evals", "true")
 	}
 	u := c.server.JoinPath("v1", "package", path)
 	u.RawQuery = q.Encode()

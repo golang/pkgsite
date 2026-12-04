@@ -25,6 +25,7 @@ import (
 
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/derrors"
+	"golang.org/x/pkgsite/internal/evals"
 	"golang.org/x/pkgsite/internal/godoc"
 	"golang.org/x/pkgsite/internal/log"
 	"golang.org/x/pkgsite/internal/stdlib"
@@ -84,17 +85,18 @@ func ServePackage(w http.ResponseWriter, r *http.Request, ds internal.DataSource
 	}
 
 	fs := internal.WithMain
-	if params.Licenses {
+	if params.Licenses || params.Evals {
 		fs |= internal.WithLicenses
 	}
 	if params.Imports {
 		fs |= internal.WithImports
 	}
-	if params.Doc != "" || params.Examples {
+	if params.Doc != "" || params.Examples || params.Evals {
 		fs |= internal.WithDocsSource
 	}
 	bc := internal.BuildContext{GOOS: params.GOOS, GOARCH: params.GOARCH}
 
+	fetchCounts := params.ImportedByCounts || (params.Evals && um.IsPackage())
 	var (
 		unit   *internal.Unit
 		counts internal.ImportedByCounts
@@ -104,7 +106,7 @@ func ServePackage(w http.ResponseWriter, r *http.Request, ds internal.DataSource
 		unit, err = ds.GetUnit(ctx, um, fs, bc)
 		return err
 	})
-	if params.ImportedByCounts {
+	if fetchCounts {
 		g.Go(func() (err error) {
 			counts, err = ds.GetImportedByCounts(ctx, pkgPath, um.ModulePath)
 			return err
@@ -123,10 +125,36 @@ func ServePackage(w http.ResponseWriter, r *http.Request, ds internal.DataSource
 		ic := toImportedByCounts(counts)
 		resp.ImportedByCounts = &ic
 	}
+	if params.Evals {
+		var countsPtr *internal.ImportedByCounts
+		if fetchCounts {
+			countsPtr = &counts
+		}
+		es, _, err := evals.Compute(r.Context(), ds, unit, bc, countsPtr)
+		if err != nil {
+			return err
+		}
+		resp.Evals = toEvals(es)
+	}
 
 	return serveJSON(w, http.StatusOK, resp, versionCacheDur(params.Version))
 }
 
+// toEvals converts internal Eval structs to their corresponding API structs.
+func toEvals(es []evals.Eval) []Eval {
+	res := make([]Eval, len(es))
+	for i, e := range es {
+		res[i] = Eval{
+			Name:        e.Type.Name,
+			Description: e.Type.APIDescription,
+			Value:       e.Value,
+		}
+	}
+	return res
+}
+
+// toImportedByCounts converts internal ImportedByCounts structs to their
+// corresponding API structs.
 func toImportedByCounts(c internal.ImportedByCounts) ImportedByCounts {
 	res := ImportedByCounts{
 		Packages: c.Packages,
@@ -983,12 +1011,14 @@ func unitToPackage(unit *internal.Unit, params PackageParams) (*Package, error) 
 	}
 
 	var licenses []License
-	for _, l := range unit.LicenseContents {
-		licenses = append(licenses, License{
-			Types:    l.Metadata.Types,
-			FilePath: l.Metadata.FilePath,
-			Contents: string(l.Contents),
-		})
+	if params.Licenses {
+		for _, l := range unit.LicenseContents {
+			licenses = append(licenses, License{
+				Types:    l.Metadata.Types,
+				FilePath: l.Metadata.FilePath,
+				Contents: string(l.Contents),
+			})
+		}
 	}
 
 	// TODO(jba): report whether the package is deprecated (its doc comment

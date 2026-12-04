@@ -588,7 +588,6 @@ func (ds *FakeDataSource) GetPathVersions(ctx context.Context, path, start strin
 		startIndex := slices.IndexFunc(filtered, func(mi *internal.ModuleInfo) bool {
 			return semver.Compare(mi.Version, start) <= 0
 		})
-		fmt.Println("sx", startIndex)
 		if startIndex == -1 {
 			return nil, "", nil
 		}

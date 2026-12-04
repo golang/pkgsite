@@ -23,7 +23,18 @@ type Package struct {
 	Imports           []string          `json:"imports,omitempty"`
 	Licenses          []License         `json:"licenses,omitempty"`
 	ImportedByCounts  *ImportedByCounts `json:"importedByCounts,omitempty"`
+	Evals             []Eval            `json:"evals,omitempty"`
 	PackageInfo
+}
+
+// Eval is a quality evaluation signal for a package.
+type Eval struct {
+	// Name is a stable identifier for the evaluation signal.
+	Name string `json:"name"`
+	// Description explains the signal.
+	Description string `json:"description"`
+	// Value is the human-readable value of the signal (for example, "85%" or "0 of 10").
+	Value string `json:"value"`
 }
 
 // ImportedByCounts holds the number of packages and modules importing some package.

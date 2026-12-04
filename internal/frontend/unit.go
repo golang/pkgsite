@@ -318,6 +318,12 @@ func unitAPIURL(um *internal.UnitMeta, requestedVersion, tab string) string {
 			path = "/v1/module/" + um.ModulePath
 		}
 		q.Set("licenses", "true")
+	case tabEvals:
+		if !um.IsPackage() {
+			return ""
+		}
+		path = "/v1/package/" + um.Path
+		q.Set("evals", "true")
 	default:
 		return ""
 	}
