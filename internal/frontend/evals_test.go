@@ -1047,6 +1047,29 @@ var XXX_Proto string
 		}
 	})
 
+	t.Run("no comparable versions takes precedence over exempt and unavailable", func(t *testing.T) {
+		fds := fakedatasource.New()
+		// The module has not adopted go.mod, so the +incompatible version is
+		// live, but there is no same-major pair to compare.
+		insertPkgNoGoMod(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Gone() {}\n")
+		mod := insertPkgNoGoMod(t, fds, "m.com", "v2.0.0+incompatible", "p", "// Package p is experimental.\npackage p\n")
+		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
+		// The latest version is exempt, and loading it fails. Neither matters,
+		// because no version is loaded when there is nothing to compare.
+		for _, ds := range []internal.DataSource{
+			fds,
+			failingUnitDataSource{DataSource: fds, version: "v2.0.0+incompatible"},
+		} {
+			got, err := computeBreakingReleases(ctx, ds, um, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != (breakingReleases{}) {
+				t.Errorf("%T: got %+v, want %+v", ds, got, breakingReleases{})
+			}
+		}
+	})
+
 	t.Run("internalize not treated as internal", func(t *testing.T) {
 		fds := fakedatasource.New()
 		insertPkg(t, fds, "m.com", "v1.0.0", "internalize", "package internalize\nfunc Gone() {}\n")

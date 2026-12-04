@@ -9,7 +9,6 @@ package frontend
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"go/printer"
 	"go/token"
 	"math"
-	"slices"
 	"strings"
 	"time"
 
@@ -424,7 +422,7 @@ type breakingReleases struct {
 //
 // If currentDocPkg is non-nil, it is reused for um.Version to avoid reloading it.
 func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta, currentDocPkg *godoc.Package) (breakingReleases, error) {
-	if !um.IsPackage() || um.IsCommand() || isInternalPath(um.Path) {
+	if !um.IsPackage() || um.IsCommand() || breakings.IsInternal(um.Path) {
 		return breakingReleases{releases: -1}, nil
 	}
 
@@ -467,46 +465,14 @@ func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *in
 		return api, nil
 	}
 
-	infos, _, err := ds.GetPathVersions(ctx, um.Path, "", 0, version.TypeRelease)
+	_, versions, err := breakings.BreakableVersions(ctx, ds, um.Path, um.ModulePath)
 	if err != nil {
 		return breakingReleases{}, err
 	}
-	var (
-		versions     []string
-		latestCompat *internal.ModuleInfo // latest non-retracted compatible release
-	)
-	for _, mi := range infos {
-		// Keep only non-retracted release versions from the same module path at
-		// v1 or higher. Different major-version modules (e.g. /v2) are allowed
-		// to break compatibility, and v0 releases carry no compatibility guarantee.
-		if mi.ModulePath != um.ModulePath || mi.Retracted {
-			continue
-		}
-		if !version.IsIncompatible(mi.Version) && (latestCompat == nil || version.Later(mi.Version, latestCompat.Version)) {
-			latestCompat = mi
-		}
-		if m := semver.Major(mi.Version); m != "" && m != "v0" {
-			versions = append(versions, mi.Version)
-		}
-	}
-	// Like the go command (see version.LatestVersion), ignore +incompatible
-	// versions if the latest compatible version has a go.mod file: the module
-	// has adopted proper versioning, and the +incompatible versions are
-	// superseded pre-module tags. Otherwise, being later in semver order,
-	// they would displace the live versions from the window below.
-	if latestCompat != nil && latestCompat.HasGoMod {
-		versions = slices.DeleteFunc(versions, version.IsIncompatible)
-	}
-	slices.SortFunc(versions, func(a, b string) int {
-		// semver.Compare ignores build metadata (such as "+incompatible"),
-		// so fall back to cmp.Compare for a deterministic order.
-		return cmp.Or(semver.Compare(a, b), cmp.Compare(a, b))
-	})
-	versions = slices.Compact(versions)
 	if len(versions) > maxBreakableVersions {
 		versions = versions[len(versions)-maxBreakableVersions:]
 	}
-	if len(versions) < 2 {
+	if !breakings.HasComparableVersions(versions) {
 		return breakingReleases{}, nil
 	}
 
@@ -528,9 +494,7 @@ func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *in
 		prevVer string
 	)
 	for i, ver := range versions {
-		hasNeighbor := (i > 0 && sameMajorVersion(versions[i-1], ver)) ||
-			(i+1 < len(versions) && sameMajorVersion(ver, versions[i+1]))
-		if !hasNeighbor {
+		if !breakings.HasSameMajorNeighbor(versions, i) {
 			prev = nil
 			prevVer = ""
 			continue
@@ -544,7 +508,7 @@ func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *in
 				return breakingReleases{}, err
 			}
 		}
-		if prev != nil && curr != nil && sameMajorVersion(prevVer, ver) {
+		if prev != nil && curr != nil && breakings.SameMajor(prevVer, ver) {
 			res.releases++
 			for _, kind := range prev.Changes(curr) {
 				if kind == breakings.ChangeBreaking {
@@ -557,16 +521,6 @@ func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *in
 		prevVer = ver
 	}
 	return res, nil
-}
-
-func sameMajorVersion(a, b string) bool {
-	m := semver.Major(a)
-	return m != "" && m == semver.Major(b)
-}
-
-// isInternalPath reports whether path is the import path of an internal package.
-func isInternalPath(path string) bool {
-	return strings.Contains("/"+path+"/", "/internal/")
 }
 
 // isMainPackage reports whether docPkg represents a main package.

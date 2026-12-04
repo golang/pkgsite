@@ -13,8 +13,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/breakings"
+	"golang.org/x/pkgsite/internal/breakings/cmd/internal/breakdb"
 )
 
 func TestChanges(t *testing.T) {
@@ -113,26 +113,8 @@ type I interface {
 	})
 }
 
-func TestIsInternal(t *testing.T) {
-	for _, tc := range []struct {
-		path string
-		want bool
-	}{
-		{"example.com/m", false},
-		{"example.com/m/internal", true},
-		{"example.com/m/internal/p", true},
-		{"example.com/m/a/internal/b", true},
-		{"example.com/m/internals", false},
-		{"example.com/m/notinternal/p", false},
-	} {
-		if got := isInternal(tc.path); got != tc.want {
-			t.Errorf("isInternal(%q) = %t, want %t", tc.path, got, tc.want)
-		}
-	}
-}
-
 func TestPrintChanges(t *testing.T) {
-	newPkg := func(path, version, src string) *pkg {
+	newPkg := func(path, version, src string) *breakdb.Package {
 		t.Helper()
 		f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, 0)
 		if err != nil {
@@ -142,18 +124,18 @@ func TestPrintChanges(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &pkg{path: path, version: version, api: api}
+		return breakdb.NewPackageFromAPI(path, version, api)
 	}
 	const (
 		v1 = "v1.0.0"
 		v2 = "v1.1.0"
 	)
-	prev := map[string]*pkg{
+	prev := map[string]*breakdb.Package{
 		"m/changed":   newPkg("m/changed", v1, "package changed; func F(int) {}"),
 		"m/removed":   newPkg("m/removed", v1, "package removed; func F() {}"),
 		"m/unchanged": newPkg("m/unchanged", v1, "package unchanged; func F() {}"),
 	}
-	curr := map[string]*pkg{
+	curr := map[string]*breakdb.Package{
 		"m/added":     newPkg("m/added", v2, "package added; func F() {}"),
 		"m/changed":   newPkg("m/changed", v2, "package changed; func F(string) {}"),
 		"m/unchanged": newPkg("m/unchanged", v2, "package unchanged; func F() {}"),
@@ -185,83 +167,8 @@ func TestPrintChanges(t *testing.T) {
 	})
 }
 
-func TestBreakablePackagesQuery(t *testing.T) {
-	got := breakablePackagesQuery()
-	want := `
-		SELECT DISTINCT ON (p.path) p.path, d.source
-		FROM modules m
-		INNER JOIN units u ON u.module_id = m.id
-		INNER JOIN paths p ON p.id = u.path_id
-		INNER JOIN documentation d ON d.unit_id = u.id
-		WHERE m.module_path = $1
-		  AND m.version = $2
-		  AND u.name != 'main'
-		  AND d.source IS NOT NULL
-		ORDER BY
-			p.path,
-			CASE
-				WHEN d.goos = 'all' AND d.goarch = 'all' THEN 0
-				WHEN d.goos = 'linux' AND d.goarch = 'amd64' THEN 1
-				WHEN d.goos = 'windows' AND d.goarch = 'amd64' THEN 2
-				WHEN d.goos = 'darwin' AND d.goarch = 'amd64' THEN 3
-				WHEN d.goos = 'js' AND d.goarch = 'wasm' THEN 4
-				ELSE 5
-			END,
-			d.goos,
-			d.goarch
-	`
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("breakablePackagesQuery mismatch (-want, +got):\n%s", diff)
-	}
-}
-
-func TestFilterBreakableVersions(t *testing.T) {
-	goMod := `module example.com/m
-
-retract (
-	v1.1.0 // bad release
-	[v1.4.0, v1.5.2]
-	[v2.0.0-alpha.1+incompatible, v2.9.9+incompatible]
-)
-`
-	lmv, err := internal.NewLatestModuleVersions("example.com/m", "v1.5.2", "v1.2.0", "v1.2.0", []byte(goMod))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	raw := []string{
-		"",
-		"not-semver",
-		"v0.1.0",
-		"v0.37.2",
-		"v1.0.0",
-		"v1.1.0",
-		"v1.2.0",
-		"v1.2.0",
-		"v1.3.0-beta.1",
-		"v1.4.0",
-		"v1.5.2",
-		"v2.0.0+incompatible",
-		"v2.5.0+incompatible",
-		"v3.0.0+incompatible",
-		"v3.1.0-rc.1+incompatible",
-		"v4.0.0-pre",
-	}
-	got := filterBreakableVersions(raw, lmv)
-	want := []string{"v1.0.0", "v1.2.0", "v3.0.0+incompatible"}
-	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("filterBreakableVersions with lmv mismatch (-want +got):\n%s", diff)
-	}
-
-	gotNil := filterBreakableVersions([]string{"v0.1.0", "v2.0.0+incompatible", "v1.0.0"}, nil)
-	wantNil := []string{"v1.0.0", "v2.0.0+incompatible"}
-	if diff := cmp.Diff(wantNil, gotNil); diff != "" {
-		t.Errorf("filterBreakableVersions with nil lmv mismatch (-want +got):\n%s", diff)
-	}
-}
-
 func TestDiffVersionsSkipsCrossMajor(t *testing.T) {
-	newPkg := func(path, version, src string) *pkg {
+	newPkg := func(path, version, src string) *breakdb.Package {
 		t.Helper()
 		f, err := parser.ParseFile(token.NewFileSet(), "p.go", src, 0)
 		if err != nil {
@@ -271,31 +178,16 @@ func TestDiffVersionsSkipsCrossMajor(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return &pkg{path: path, version: version, api: api}
+		return breakdb.NewPackageFromAPI(path, version, api)
 	}
 
-	byVer := map[string]map[string]*pkg{
+	byVer := map[string]map[string]*breakdb.Package{
 		"v1.0.0":              {"m/p": newPkg("m/p", "v1.0.0", "package p; func V1A() {}")},
 		"v1.1.0":              {"m/p": newPkg("m/p", "v1.1.0", "package p; func V1B() {}")},
 		"v2.0.0+incompatible": {"m/p": newPkg("m/p", "v2.0.0+incompatible", "package p; func V2A() {}")},
 		"v2.1.0+incompatible": {"m/p": newPkg("m/p", "v2.1.0+incompatible", "package p; func V2B() {}")},
 		"v3.0.0+incompatible": {"m/p": newPkg("m/p", "v3.0.0+incompatible", "package p; func V3A() {}")},
 		"v3.1.0+incompatible": {"m/p": newPkg("m/p", "v3.1.0+incompatible", "package p; func V3B() {}")},
-	}
-
-	for _, tc := range []struct {
-		vers []string
-		want bool
-	}{
-		{nil, false},
-		{[]string{"v1.0.0"}, false},
-		{[]string{"v1.0.0", "v2.0.0+incompatible", "v3.0.0+incompatible"}, false},
-		{[]string{"v1.0.0", "v1.1.0"}, true},
-		{[]string{"v1.0.0", "v2.0.0+incompatible", "v2.1.0+incompatible"}, true},
-	} {
-		if got := hasComparableVersions(tc.vers); got != tc.want {
-			t.Errorf("hasComparableVersions(%v) = %t, want %t", tc.vers, got, tc.want)
-		}
 	}
 
 	t.Run("isolated solo major skipped", func(t *testing.T) {
@@ -308,7 +200,7 @@ func TestDiffVersionsSkipsCrossMajor(t *testing.T) {
 		}
 		var loaded []string
 		var buf bytes.Buffer
-		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*breakdb.Package, error) {
 			loaded = append(loaded, ver)
 			return byVer[ver], nil
 		})
@@ -339,7 +231,7 @@ v3.0.0+incompatible -> v3.1.0+incompatible:
 		versions := []string{"v1.0.0", "v1.1.0", "v2.0.0+incompatible"}
 		var loaded []string
 		var buf bytes.Buffer
-		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*breakdb.Package, error) {
 			loaded = append(loaded, ver)
 			return byVer[ver], nil
 		})
@@ -365,7 +257,7 @@ v3.0.0+incompatible -> v3.1.0+incompatible:
 		versions := []string{"v1.0.0", "v2.0.0+incompatible", "v2.1.0+incompatible"}
 		var loaded []string
 		var buf bytes.Buffer
-		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*breakdb.Package, error) {
 			loaded = append(loaded, ver)
 			return byVer[ver], nil
 		})
@@ -396,7 +288,7 @@ v3.0.0+incompatible -> v3.1.0+incompatible:
 		}
 		var loaded []string
 		var buf bytes.Buffer
-		err := diffVersions(&buf, versions, func(ver string) (map[string]*pkg, error) {
+		err := diffVersions(&buf, versions, func(ver string) (map[string]*breakdb.Package, error) {
 			loaded = append(loaded, ver)
 			return byVer[ver], nil
 		})
@@ -425,7 +317,7 @@ v2.0.0+incompatible -> v2.1.0+incompatible:
 	t.Run("load error propagated", func(t *testing.T) {
 		wantErr := errors.New("load failed")
 		var buf bytes.Buffer
-		err := diffVersions(&buf, []string{"v1.0.0", "v1.1.0"}, func(ver string) (map[string]*pkg, error) {
+		err := diffVersions(&buf, []string{"v1.0.0", "v1.1.0"}, func(ver string) (map[string]*breakdb.Package, error) {
 			if ver == "v1.1.0" {
 				return nil, wantErr
 			}
