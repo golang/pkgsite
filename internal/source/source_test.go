@@ -32,6 +32,7 @@ func TestMatchStatic(t *testing.T) {
 		{"git.com/repo.git/dir", "git.com/repo", "dir"},
 		{"mercurial.com/repo.hg", "mercurial.com/repo", ""},
 		{"mercurial.com/repo.hg/dir", "mercurial.com/repo", "dir"},
+		{"git.launchpad.net/a/b/c/d", "git.launchpad.net/a/b/c/d", ""},
 	} {
 		t.Run(test.in, func(t *testing.T) {
 			gotRepo, gotSuffix, _, _, err := matchStatic(test.in)
@@ -227,13 +228,21 @@ func TestModuleInfoDynamic(t *testing.T) {
 			},
 		},
 		{
-
 			"bob.com/bad/apache",
 			&Info{
 				repoURL:   "https://git.apache.org/>$",
 				moduleDir: "",
 				commit:    "v1.2.3",
 				templates: githubURLTemplates,
+			},
+		},
+		{
+			"launchpad.net/a/b/c/d",
+			&Info{
+				repoURL:   "https://git.launchpad.net/a/b/c/d",
+				moduleDir: "",
+				commit:    "h=v1.2.3",
+				templates: cgitURLTemplates,
 			},
 		},
 	} {
@@ -505,6 +514,10 @@ var testWeb = map[string]string{
 		`<meta name="go-import" content="myitcv.io/blah2 git https://github.com/myitcv/x">` +
 		`<meta name="go-import" content="myitcv.io/blah2 mod https://raw.githubusercontent.com/myitcv/pubx/master">` +
 		`</head>`,
+	// Package hosted on Launchpad Git.
+	"https://launchpad.net/a/b/c/d": `<head>
+		<meta name="go-import" content="launchpad.net/a/b/c/d git https://git.launchpad.net/a/b/c/d">
+	</head>`,
 }
 
 func TestJSON(t *testing.T) {
@@ -605,7 +618,7 @@ func TestMatchLegacyTemplates(t *testing.T) {
 		},
 		{
 			sm:                     sourceMeta{"", "", "", "", "https://git.zx2c4.com/wireguard-windows/tree{/dir}/{file}#n{line}"},
-			wantTemplates:          fdioURLTemplates,
+			wantTemplates:          cgitURLTemplates,
 			wantTransformCommitNil: false,
 		},
 		{
