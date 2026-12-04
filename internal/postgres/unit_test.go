@@ -914,7 +914,7 @@ func TestGetUnitBypass(t *testing.T) {
 			ctx := context.Background()
 
 			if test.bypass {
-				testDB = NewBypassingLicenseCheck(testDB.db)
+				testDB = newdb(testDB.db, true, false)
 			}
 
 			m := nonRedistributableModule()

@@ -24,22 +24,27 @@ type DB struct {
 	cancel             func()
 }
 
-// New returns a new postgres DB.
+// New returns a new postgres DB and starts a poller for excluded patterns.
 func New(db *database.DB) *DB {
-	return newdb(db, false)
+	return newdb(db, false, true)
+}
+
+// NewWithoutPoller returns a new postgres DB without starting the poller
+// for excluded patterns. Excluded patterns are not loaded initially or refreshed
+// in the bqckground. IsExcluded returns false unless patterns are loaded
+// explicitly (e.g., via [DB.InsertExcludedPattern]).
+func NewWithoutPoller(db *database.DB) *DB {
+	return newdb(db, false, false)
 }
 
 // NewBypassingLicenseCheck returns a new postgres DB that bypasses license
 // checks. That means all data will be inserted and returned for
 // non-redistributable modules, packages and directories.
 func NewBypassingLicenseCheck(db *database.DB) *DB {
-	return newdb(db, true)
+	return newdb(db, true, true)
 }
 
-// For testing.
-var startPoller = true
-
-func newdb(db *database.DB, bypass bool) *DB {
+func newdb(db *database.DB, bypass, poll bool) *DB {
 	p := poller.New(
 		[]string(nil),
 		func(ctx context.Context) (any, error) {
@@ -49,7 +54,7 @@ func newdb(db *database.DB, bypass bool) *DB {
 			log.Errorf(context.Background(), "getting excluded prefixes: %v", err)
 		})
 	ctx, cancel := context.WithCancel(context.Background())
-	if startPoller {
+	if poll {
 		p.Poll(ctx) // Initialize the state.
 		p.Start(ctx, time.Minute)
 	}

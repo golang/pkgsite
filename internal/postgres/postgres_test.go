@@ -18,8 +18,8 @@ import (
 var acquire func(*testing.T) (*DB, func())
 
 func TestMain(m *testing.M) {
-	startPoller = false
-	RunDBTestsInParallel("discovery_postgres_test", 4, m, &acquire)
+	// false arg: do not start excluded-pattern poller
+	RunDBTestsInParallel("discovery_postgres_test", 4, m, &acquire, false)
 }
 
 func TestGetOldestUnprocessedIndexTime(t *testing.T) {

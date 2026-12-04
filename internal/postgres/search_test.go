@@ -845,7 +845,7 @@ func TestSearchBypass(t *testing.T) {
 			ctx := context.Background()
 
 			if test.bypass {
-				testDB = NewBypassingLicenseCheck(testDB.db)
+				testDB = newdb(testDB.db, true, false)
 			}
 
 			m := nonRedistributableModule()
@@ -1111,7 +1111,7 @@ func TestGetPackagesForSearchDocumentUpsert(t *testing.T) {
 			defer release()
 
 			if test.bypass {
-				testDB = NewBypassingLicenseCheck(testDB.db)
+				testDB = newdb(testDB.db, true, false)
 			}
 			testDB.MustInsertModule(t, moduleA)
 			testDB.MustInsertModule(t, moduleN)

@@ -38,8 +38,10 @@ func recreateDB(dbName string) error {
 
 // SetupTestDB creates a test database named dbName if it does not already
 // exist, and migrates it to the latest schema from the migrations directory.
-func SetupTestDB(dbName string) (_ *DB, err error) {
-	defer derrors.Wrap(&err, "SetupTestDB(%q)", dbName)
+// If poll is true, it starts the excluded-pattern poller via [New]; otherwise
+// it uses [NewWithoutPoller].
+func SetupTestDB(dbName string, poll bool) (_ *DB, err error) {
+	defer derrors.Wrap(&err, "SetupTestDB(%q, %t)", dbName, poll)
 
 	if err := database.CreateDBIfNotExists(dbName); err != nil {
 		return nil, fmt.Errorf("CreateDBIfNotExists(%q): %w", dbName, err)
@@ -61,7 +63,10 @@ func SetupTestDB(dbName string) (_ *DB, err error) {
 	if err != nil {
 		return nil, err
 	}
-	return New(db), nil
+	if poll {
+		return New(db), nil
+	}
+	return NewWithoutPoller(db), nil
 }
 
 // ResetTestDB truncates all data from the given test DB.  It should be called
@@ -80,7 +85,7 @@ func ResetTestDB(db *DB, t *testing.T) {
 // database.
 func RunDBTests(dbName string, m *testing.M, testDB **DB) {
 	database.QueryLoggingDisabled = true
-	db, err := SetupTestDB(dbName)
+	db, err := SetupTestDB(dbName, true)
 	if err != nil {
 		if errors.Is(err, derrors.NotFound) && os.Getenv("GO_DISCOVERY_TESTDB") != "true" {
 			log.Printf("SKIPPING: could not connect to DB (see doc/postgres.md to set up): %v", err)
@@ -99,18 +104,20 @@ func RunDBTests(dbName string, m *testing.M, testDB **DB) {
 // RunDBTestsInParallel sets up numDBs databases, then runs the tests. Before it runs them,
 // it sets acquirep to a function that tests should use to acquire a database. The second
 // return value of the function should be called in a defer statement to release the database.
+// The poll argument is passed to [SetupTestDB] to control whether the excluded-pattern
+// poller is started for each database.
 // For example:
 //
 //	func Test(t *testing.T) {
 //	    db, release := acquire(t)
 //	    defer release()
 //	}
-func RunDBTestsInParallel(dbBaseName string, numDBs int, m *testing.M, acquirep *func(*testing.T) (*DB, func())) {
+func RunDBTestsInParallel(dbBaseName string, numDBs int, m *testing.M, acquirep *func(*testing.T) (*DB, func()), poll bool) {
 	start := time.Now()
 	database.QueryLoggingDisabled = true
 	dbs := make(chan *DB, numDBs)
 	for i := range numDBs {
-		db, err := SetupTestDB(fmt.Sprintf("%s-%d", dbBaseName, i))
+		db, err := SetupTestDB(fmt.Sprintf("%s-%d", dbBaseName, i), poll)
 		if err != nil {
 			if errors.Is(err, derrors.NotFound) && os.Getenv("GO_DISCOVERY_TESTDB") != "true" {
 				log.Printf("SKIPPING: could not connect to DB (see doc/postgres.md to set up): %v", err)

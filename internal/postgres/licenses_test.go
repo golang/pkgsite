@@ -169,7 +169,7 @@ func TestGetLicensesBypass(t *testing.T) {
 	defer release()
 	ctx := context.Background()
 
-	bypassDB := NewBypassingLicenseCheck(testDB.db)
+	bypassDB := newdb(testDB.db, true, false)
 
 	// Insert with non-redistributable license contents.
 	m := nonRedistributableModule()

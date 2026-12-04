@@ -56,7 +56,7 @@ func setupTestDB(t *testing.T) internal.TestingDataSource {
 	t.Cleanup(func() { log.SetLevel(orig.String()) })
 	log.SetLevel("Info")
 	const testDB = "pkgsite_api"
-	db, err := postgres.SetupTestDB(testDB)
+	db, err := postgres.SetupTestDB(testDB, false)
 	if err != nil {
 		if errors.Is(err, derrors.NotFound) && os.Getenv("GO_DISCOVERY_TESTDB") != "true" {
 			t.Skipf("could not connect to DB (see doc/postgres.md to set up): %v", err)

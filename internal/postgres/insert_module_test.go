@@ -156,7 +156,7 @@ func TestInsertModuleLicenseCheck(t *testing.T) {
 
 			var db *DB
 			if bypass {
-				db = NewBypassingLicenseCheck(testDB.db)
+				db = newdb(testDB.db, true, false)
 			} else {
 				db = testDB
 			}
