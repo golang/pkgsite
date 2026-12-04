@@ -38,7 +38,7 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
-	"golang.org/x/pkgsite/internal/frontend"
+	"golang.org/x/pkgsite/internal/evals"
 	"golang.org/x/pkgsite/internal/proxy"
 )
 
@@ -309,7 +309,7 @@ func newServer(modulePath, resolvedVersion string, contentDir fs.FS) (*server, e
 		pkgNumNeed := 0
 
 		// Call the same function used by the evals page to summarize documentation.
-		frontend.CollectSymbols(astFiles, func(id *ast.Ident, has bool) {
+		evals.CollectSymbols(astFiles, func(id *ast.Ident, has bool) {
 			pos := fset.Position(id.Pos())
 			end := fset.Position(id.End())
 

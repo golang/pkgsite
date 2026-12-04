@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"go/parser"
+	"go/token"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +23,7 @@ import (
 	"golang.org/x/pkgsite/internal/api"
 	"golang.org/x/pkgsite/internal/config"
 	"golang.org/x/pkgsite/internal/cookie"
+	"golang.org/x/pkgsite/internal/godoc"
 	"golang.org/x/pkgsite/internal/testing/fakedatasource"
 	"golang.org/x/pkgsite/internal/testing/sample"
 	"golang.org/x/pkgsite/static"
@@ -860,4 +863,32 @@ func TestHTMLCacheHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+// parseTestPackage creates a godoc.Package with the given files. It removes the
+// bodies of functions, encodes and then decodes the package, to simulate what the
+// frontend actually observes. It returns the decoded package.
+func parseTestPackage(t *testing.T, files map[string]string) *godoc.Package {
+	if len(files) == 0 {
+		return nil
+	}
+	t.Helper()
+	fset := token.NewFileSet()
+	docPkg := godoc.NewPackage(fset, nil)
+	for name, src := range files {
+		f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parser.ParseFile(%q): %v", name, err)
+		}
+		docPkg.AddFile(f, true)
+	}
+	bytes, err := docPkg.Encode(context.Background())
+	if err != nil {
+		t.Fatalf("docPkg.Encode: %v", err)
+	}
+	decodedPkg, err := godoc.DecodePackage(bytes)
+	if err != nil {
+		t.Fatalf("godoc.DecodePackage: %v", err)
+	}
+	return decodedPkg
 }
