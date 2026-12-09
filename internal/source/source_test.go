@@ -33,6 +33,9 @@ func TestMatchStatic(t *testing.T) {
 		{"mercurial.com/repo.hg", "mercurial.com/repo", ""},
 		{"mercurial.com/repo.hg/dir", "mercurial.com/repo", "dir"},
 		{"git.launchpad.net/a/b/c/d", "git.launchpad.net/a/b/c/d", ""},
+		{"git.launchpad.net/a/b.git", "git.launchpad.net/a/b", ""},
+		{"git.launchpad.net/a/b.git/sub", "git.launchpad.net/a/b", "sub"},
+		{"git.launchpad.net/a.b/c.d.git/sub", "git.launchpad.net/a.b/c.d", "sub"},
 	} {
 		t.Run(test.in, func(t *testing.T) {
 			gotRepo, gotSuffix, _, _, err := matchStatic(test.in)

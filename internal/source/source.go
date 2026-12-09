@@ -282,8 +282,6 @@ func ModuleInfo(ctx context.Context, client *Client, modulePath, v string) (info
 		adjustGoRepoInfo(info, modulePath, version.IsPseudo(v))
 	}
 	return info, nil
-	// TODO(golang/go#39627): support launchpad.net, including the special case
-	// in cmd/go/internal/get/vcs.go.
 }
 
 func NewStdlibInfo(version string) (_ *Info, err error) {
@@ -740,7 +738,7 @@ var patterns = []struct {
 		templates: githubURLTemplates,
 	},
 	{
-		pattern:         `^(?P<repo>git\.launchpad\.net/.+)$`,
+		pattern:         `^(?P<repo>git\.launchpad\.net/.+?)(\.git(/|$)|$)`,
 		templates:       cgitURLTemplates,
 		transformCommit: cgitTransformCommit,
 	},
