@@ -74,9 +74,14 @@ EOUSAGE
 
 dcompose() {
   msg="$@"
-  # Scrub Token from output.
-  if [[ $msg == *",Token:"* ]]; then
-    msg="${msg%*,Token* *},Token:<redacted> ${msg#*,Token* *}"
+  # Scrub auth headers from output.
+  local hdr_prefix="-headers '"
+  local squote="'"
+  if [[ $msg == *"$hdr_prefix"* ]]; then
+    local before="${msg%%"$hdr_prefix"*}"
+    local after="${msg#*"$hdr_prefix"}"
+    after="${after#*"$squote"}"
+    msg="${before}${hdr_prefix}<redacted>${squote}${after}"
   fi
   local cmd="docker compose -f devtools/docker/compose.yaml"
   info "\$ $cmd $msg"
@@ -151,11 +156,21 @@ main() {
     exp|dev|staging)
       test_server="https://$env-pkg.go.dev"
       debugger_url="-d ws://chromedp:$chromedp_port"
-      headers="-headers 'X-Go-Discovery-Auth-Bypass-Quota:$GO_DISCOVERY_E2E_QUOTA_BYPASS,Authorization: Bearer $idtoken'"
+      local hdrs="Authorization: Bearer $idtoken"
+      if [[ -n "$GO_DISCOVERY_E2E_QUOTA_BYPASS" ]]; then
+        hdrs="X-Go-Discovery-Auth-Bypass-Quota:$GO_DISCOVERY_E2E_QUOTA_BYPASS,X-Go-Discovery-Auth-Bypass-Cache:$GO_DISCOVERY_E2E_QUOTA_BYPASS,$hdrs"
+      else
+        warn "GO_DISCOVERY_E2E_QUOTA_BYPASS is not set; cache and quota will not be bypassed"
+      fi
+      headers="-headers '$hdrs'"
       ;;
     prod)
       test_server="https://pkg.go.dev"
-      headers="-headers 'X-Go-Discovery-Auth-Bypass-Quota:$GO_DISCOVERY_E2E_QUOTA_BYPASS'"
+      if [[ -n "$GO_DISCOVERY_E2E_QUOTA_BYPASS" ]]; then
+        headers="-headers 'X-Go-Discovery-Auth-Bypass-Quota:$GO_DISCOVERY_E2E_QUOTA_BYPASS,X-Go-Discovery-Auth-Bypass-Cache:$GO_DISCOVERY_E2E_QUOTA_BYPASS'"
+      else
+        warn "GO_DISCOVERY_E2E_QUOTA_BYPASS is not set; cache and quota will not be bypassed"
+      fi
       ;;
     local)
       test_server="http://localhost:$frontend_port"

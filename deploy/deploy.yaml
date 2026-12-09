@@ -63,7 +63,7 @@ steps:
     args:
       - staging
     env:
-      - QUOTA_BYPASS=$_QUOTA_BYPASS
+      - GO_DISCOVERY_E2E_QUOTA_BYPASS=$_QUOTA_BYPASS
       - GO_VERSION=$_GO_VERSION
   - id: Config - prod
     name: gcr.io/cloud-builders/gcloud
