@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -95,6 +96,32 @@ func TestSetAndLoadExperiments(t *testing.T) {
 	makeRequest(t)
 	if featureIsOn {
 		t.Fatalf("experiment %q should not be active", testFeature)
+	}
+}
+
+func TestExperimentQueryParam(t *testing.T) {
+	getter := func(context.Context) ([]*internal.Experiment, error) { return nil, nil }
+	experimenter, err := NewExperimenter(t.Context(), time.Hour, getter, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		query string
+		want  []string
+	}{
+		{"", nil},
+		{"experiment=a", []string{"a"}},
+		{"experiment=+a", []string{"a"}},
+		{"experiment=a%20", []string{"a"}},
+		{"experiment=++a++&experiment=b+", []string{"a", "b"}},
+	} {
+		r := httptest.NewRequest("GET", "/?"+test.query, nil)
+		r = experimenter.setExperimentsForRequest(r)
+		got := experiment.FromContext(r.Context()).Active()
+		slices.Sort(got)
+		if !slices.Equal(got, test.want) {
+			t.Errorf("query %q: got experiments %q, want %q", test.query, got, test.want)
+		}
 	}
 }
 

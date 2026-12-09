@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/derrors"
@@ -78,6 +79,13 @@ func init() {
 	for _, t := range unitTabs {
 		unitTabLookup[t.Name] = t
 	}
+}
+
+// unitTab returns the value of the "tab" query parameter of r.
+// It trims space from the value, because the cache middleware does so when
+// constructing its keys.
+func unitTab(r *http.Request) string {
+	return strings.TrimSpace(r.FormValue("tab"))
 }
 
 // fetchDetailsForUnit returns tab details by delegating to the correct detail

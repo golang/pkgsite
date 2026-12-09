@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
 )
 
 // ListParams are common pagination and filtering parameters.
@@ -118,6 +119,10 @@ type VulnParams struct {
 // ParseParams populates a struct from url.Values using 'form' tags.
 // dst must be a pointer to a struct. It supports embedded structs recursively,
 // pointers, slices, and basic types (string, bool, int types).
+//
+// ParseParams trims leading and trailing space from every value. The cache
+// middleware does the same when constructing its keys, so a request must be
+// served the same way with or without the space.
 func ParseParams(v url.Values, dst any) error {
 	val := reflect.ValueOf(dst)
 	if val.Kind() != reflect.Pointer || val.Elem().Kind() != reflect.Struct {
@@ -204,6 +209,7 @@ func setAny(field reflect.Value, tag, val string) error {
 }
 
 func setSingle(field reflect.Value, tag, val string) error {
+	val = strings.TrimSpace(val)
 	switch field.Kind() {
 	case reflect.String:
 		field.SetString(val)

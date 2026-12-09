@@ -182,6 +182,12 @@ func TestServeVulnerabilities(t *testing.T) {
 			wantStatus: http.StatusOK,
 		},
 		{
+			name:       "space around version and module",
+			url:        "/v1/vulns/example.com/pkg?version=+v1.0.0+&module=%20example.com%20",
+			wantStatus: http.StatusOK,
+			want:       []Vulnerability{vuln1, vuln2},
+		},
+		{
 			name:       "filter by Go field name fails",
 			url:        `/v1/vulns/example.com?version=v1.0.0&filter=ID=="VULN-1"`,
 			wantStatus: http.StatusBadRequest,
@@ -420,5 +426,84 @@ func TestServeSearchSymbol(t *testing.T) {
 					ds.gotOpts.SearchSymbols, ds.gotOpts.SymbolFilter, wantSearchSymbols, test.wantSymbol)
 			}
 		})
+	}
+}
+
+// spyBuildContextDataSource records the build context passed to GetUnit and
+// GetSymbols.
+type spyBuildContextDataSource struct {
+	internal.DataSource
+	gotBC internal.BuildContext
+}
+
+func (s *spyBuildContextDataSource) GetUnitMeta(ctx context.Context, path, modulePath, version string) (*internal.UnitMeta, error) {
+	return &internal.UnitMeta{
+		Path: path,
+		Name: "pkg",
+		ModuleInfo: internal.ModuleInfo{
+			ModulePath: modulePath,
+			Version:    "v1.0.0",
+		},
+	}, nil
+}
+
+func (s *spyBuildContextDataSource) GetUnit(ctx context.Context, um *internal.UnitMeta, fields internal.FieldSet, bc internal.BuildContext) (*internal.Unit, error) {
+	s.gotBC = bc
+	return &internal.Unit{UnitMeta: *um}, nil
+}
+
+func (s *spyBuildContextDataSource) GetSymbols(ctx context.Context, pkgPath, modulePath, version string, bc internal.BuildContext) ([]*internal.Symbol, error) {
+	s.gotBC = bc
+	return nil, nil
+}
+
+func TestBuildContextParamsTrimmed(t *testing.T) {
+	want := internal.BuildContext{GOOS: "linux", GOARCH: "amd64"}
+	for _, test := range []struct {
+		name  string
+		url   string
+		serve func(http.ResponseWriter, *http.Request, internal.DataSource) error
+	}{
+		{
+			name:  "package",
+			url:   "/v1/package/example.com/pkg?module=example.com&goos=+linux+&goarch=%20amd64%20",
+			serve: ServePackage,
+		},
+		{
+			name:  "symbols",
+			url:   "/v1/symbols/example.com/pkg?module=example.com&goos=+linux+&goarch=%20amd64%20",
+			serve: ServePackageSymbols,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ds := &spyBuildContextDataSource{}
+			r := httptest.NewRequest("GET", test.url, nil)
+			w := httptest.NewRecorder()
+			if err := test.serve(w, r, ds); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d (body: %s)", w.Code, http.StatusOK, w.Body.String())
+			}
+			if ds.gotBC != want {
+				t.Errorf("build context = %+v, want %+v", ds.gotBC, want)
+			}
+		})
+	}
+}
+
+func TestServePackageEchoesTrimmedBuildContext(t *testing.T) {
+	ds := &spyBuildContextDataSource{}
+	r := httptest.NewRequest("GET", "/v1/package/example.com/pkg?module=example.com&goos=+linux+&goarch=+amd64+", nil)
+	w := httptest.NewRecorder()
+	if err := ServePackage(w, r, ds); err != nil {
+		t.Fatal(err)
+	}
+	var got Package
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatalf("json.Unmarshal: %v (body: %s)", err, w.Body.String())
+	}
+	if got.GOOS != "linux" || got.GOARCH != "amd64" {
+		t.Errorf("got GOOS=%q, GOARCH=%q; want linux, amd64", got.GOOS, got.GOARCH)
 	}
 }

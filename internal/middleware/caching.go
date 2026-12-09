@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -175,6 +176,8 @@ func (c *cache) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // cacheKey returns a canonical cache key for u by sorting query parameters
 // alphabetically so requests with equivalent query parameters in different
 // orders share the same cache entry.
+// It also trims space from the ends of query parameters, since it is never
+// significant.
 func cacheKey(u *url.URL) string {
 	if u.RawQuery == "" {
 		return u.String()
@@ -183,6 +186,16 @@ func cacheKey(u *url.URL) string {
 	if err != nil {
 		return u.String()
 	}
+
+	// Trim space from params. We can modify the map because
+	// [url.ParseQuery] returns a fresh one.
+	// TODO: write a middleware function to trim param spaces.
+	for _, vs := range q {
+		for i, v := range vs {
+			vs[i] = strings.TrimSpace(v)
+		}
+	}
+
 	u2 := *u
 	u2.RawQuery = q.Encode()
 	return u2.String()

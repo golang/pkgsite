@@ -125,7 +125,7 @@ func (s *Server) serveUnitPage(ctx context.Context, w http.ResponseWriter, r *ht
 	defer derrors.Wrap(&err, "serveUnitPage(ctx, w, r, ds, %v)", info)
 	defer stats.Elapsed(ctx, "serveUnitPage")()
 
-	tab := r.FormValue("tab")
+	tab := unitTab(r)
 	if tab == "" {
 		// Default to details tab when there is no tab param.
 		tab = tabMain
@@ -155,7 +155,12 @@ func (s *Server) serveUnitPage(ctx context.Context, w http.ResponseWriter, r *ht
 	// build context, which will match the first (and preferred) build context.
 	// It's also okay to provide just one (e.g. GOOS=windows), which will select
 	// the first doc with that value, ignoring the other one.
-	bc := internal.BuildContext{GOOS: r.FormValue("GOOS"), GOARCH: r.FormValue("GOARCH")}
+	// Trim space from the values, because the cache middleware does so when
+	// constructing its keys.
+	bc := internal.BuildContext{
+		GOOS:   strings.TrimSpace(r.FormValue("GOOS")),
+		GOARCH: strings.TrimSpace(r.FormValue("GOARCH")),
+	}
 	d, err := fetchDetailsForUnit(ctx, r, tab, ds, um, info.RequestedVersion, bc, s.vulnClient)
 	if err != nil {
 		return err

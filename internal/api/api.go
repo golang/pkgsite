@@ -426,11 +426,12 @@ func ServeSearch(w http.ResponseWriter, r *http.Request, ds internal.DataSource)
 		return err
 	}
 
-	query := strings.TrimSpace(params.Query)
+	// ParseParams has already trimmed space from the parameter values.
+	query := params.Query
 	if query == "" {
 		return BadRequest("missing query", "provide the query by using the query parameter 'q'")
 	}
-	symbol := strings.TrimSpace(params.Symbol)
+	symbol := params.Symbol
 	if symbol != "" {
 		if strings.ContainsFunc(symbol, unicode.IsSpace) {
 			return BadRequest("invalid symbol", "the 'symbol' query parameter must be a single symbol name without whitespace")

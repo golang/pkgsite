@@ -155,6 +155,43 @@ func TestCache(t *testing.T) {
 			wantBody:      "7",
 			wantStatus:    http.StatusOK,
 		},
+		{
+			label:         "padded query params hit unpadded entry",
+			path:          "A?a=+1&b=2%20",
+			body:          "9",
+			status:        http.StatusForbidden,
+			wantHitCounts: map[bool]int{false: 4, true: 4},
+			wantBody:      "7",
+			wantStatus:    http.StatusOK,
+		},
+		{
+			label:         "padded query params first",
+			path:          "A?c=++3+",
+			body:          "10",
+			status:        http.StatusOK,
+			wantHitCounts: map[bool]int{false: 5, true: 4},
+			wantBody:      "10",
+			wantStatus:    http.StatusOK,
+		},
+		{
+			label:         "unpadded query params hit padded entry",
+			path:          "A?c=3",
+			body:          "11",
+			status:        http.StatusForbidden,
+			wantHitCounts: map[bool]int{false: 5, true: 5},
+			wantBody:      "10",
+			wantStatus:    http.StatusOK,
+		},
+		{
+			// Space inside a value is significant.
+			label:         "internal space misses",
+			path:          "A?c=3+3",
+			body:          "12",
+			status:        http.StatusOK,
+			wantHitCounts: map[bool]int{false: 6, true: 5},
+			wantBody:      "12",
+			wantStatus:    http.StatusOK,
+		},
 	}
 
 	for _, test := range tests {
@@ -212,6 +249,17 @@ func TestCacheKey(t *testing.T) {
 		{"/v1/search", "/v1/search"},
 		{"/v1/search?q=http", "/v1/search?q=http"},
 		{"/v1/search?limit=10&q=http", "/v1/search?limit=10&q=http"},
+		{"/v1/search?limit=10+&q=++http+", "/v1/search?limit=10&q=http"},
+		{"/v1/search?q=%20http%20", "/v1/search?q=http"},
+		{"/v1/search?q=%09http%0A", "/v1/search?q=http"},
+		// Space inside a value is preserved.
+		{"/v1/search?q=+net++http+", "/v1/search?q=net++http"},
+		// Every value of a repeated parameter is trimmed.
+		{"/v1/search?a=1+&a=+2", "/v1/search?a=1&a=2"},
+		// A value that is only space becomes empty.
+		{"/v1/search?q=+", "/v1/search?q="},
+		// Keys are not trimmed.
+		{"/v1/search?q+=http", "/v1/search?q+=http"},
 		{"/v1/search?q=http&limit=10", "/v1/search?limit=10&q=http"},
 		{"/v1/search?symbol=New&q=http&filter=net", "/v1/search?filter=net&q=http&symbol=New"},
 		{"/v1/search?q=%ZZ", "/v1/search?q=%ZZ"},

@@ -117,6 +117,47 @@ func TestParseParams(t *testing.T) {
 			},
 		},
 		{
+			name: "Space around values is trimmed",
+			values: url.Values{
+				"module":  {" m "},
+				"version": {"\tv1.0.0\n"},
+				"goos":    {"linux "},
+				"goarch":  {" amd64"},
+				"doc":     {" md "},
+				"imports": {" true "},
+			},
+			dst: &PackageParams{},
+			want: &PackageParams{
+				Module:  "m",
+				Version: "v1.0.0",
+				GOOS:    "linux",
+				GOARCH:  "amd64",
+				Doc:     "md",
+				Imports: true,
+			},
+		},
+		{
+			name:   "Space around int and inside string",
+			values: url.Values{"q": {"  net  http "}, "limit": {" 10 "}, "filter": {" "}},
+			dst:    &SearchParams{},
+			want: &SearchParams{
+				Query:      "net  http",
+				ListParams: ListParams{Limit: 10},
+			},
+		},
+		{
+			name:   "Space around slice elements",
+			values: url.Values{"slice": {" a", "b "}},
+			dst:    &extraParams{},
+			want:   &extraParams{Slice: []string{"a", "b"}},
+		},
+		{
+			name:    "Int of only space",
+			values:  url.Values{"limit": {" "}},
+			dst:     &SymbolsParams{},
+			wantErr: true,
+		},
+		{
 			name:    "Malformed int",
 			values:  url.Values{"limit": {"10.5"}},
 			dst:     &SymbolsParams{},

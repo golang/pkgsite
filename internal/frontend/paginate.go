@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 
 	"golang.org/x/pkgsite/internal/log"
 )
@@ -96,6 +97,7 @@ func newPaginationParams(r *http.Request, defaultLimit int) paginationParams {
 	positiveParam := func(key string, dflt int) (val int) {
 		var err error
 		if a := r.FormValue(key); a != "" {
+			a = strings.TrimSpace(a)
 			val, err = strconv.Atoi(a)
 			if err != nil {
 				log.Errorf(r.Context(), "strconv.Atoi(%q) for page: %v", a, err)

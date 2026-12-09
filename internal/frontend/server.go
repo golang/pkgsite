@@ -439,7 +439,7 @@ func detailsTTL(r *http.Request) time.Duration {
 	if isCrawler(r) {
 		return tinyTTL
 	}
-	return detailsTTLForPath(r.Context(), r.URL.Path, r.FormValue("tab"))
+	return detailsTTLForPath(r.Context(), r.URL.Path, unitTab(r))
 }
 
 // apiDetailsTTL assigns the cache TTL for /v1/ package and module detail requests.
@@ -461,7 +461,7 @@ func isImmutableAPIVersion(r *http.Request) bool {
 		strings.HasPrefix(r.URL.Path, "/v1/imported-by/") {
 		return false
 	}
-	v := r.URL.Query().Get("version")
+	v := strings.TrimSpace(r.URL.Query().Get("version"))
 	return !(v == "" || v == version.Latest || internal.DefaultBranches[v] || stdlib.SupportedBranches[v])
 }
 
@@ -572,7 +572,7 @@ func (w linkHeaderWriter) WriteHeader(code int) {
 // the evals tab have no API equivalent.
 func detailLinkHeader(r *http.Request) string {
 	if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
-		r.URL.Path == "/" || r.URL.Query().Get("tab") == tabEvals {
+		r.URL.Path == "/" || unitTab(r) == tabEvals {
 		return ""
 	}
 	return apiDiscoveryLinkHeader
@@ -593,7 +593,7 @@ func (s *Server) searchLinkHeader(r *http.Request) string {
 // monitoring.
 func TagRoute(route string, r *http.Request) string {
 	tag := strings.Trim(route, "/")
-	if tab := r.FormValue("tab"); tab != "" {
+	if tab := unitTab(r); tab != "" {
 		// Verify that the tab value actually exists, otherwise this is unsanitized
 		// input and could result in unbounded cardinality in our metrics.
 		if _, ok := unitTabLookup[tab]; ok {

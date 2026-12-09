@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"net/http"
+	"strings"
 	"time"
 
 	"golang.org/x/pkgsite/internal"
@@ -93,7 +94,11 @@ func (e *Experimenter) setExperimentsForRequest(r *http.Request) *http.Request {
 			exps = append(exps, exp.Name)
 		}
 	}
-	exps = append(exps, r.URL.Query()[experimentQueryParamKey]...)
+	// Trim space from the query param values, because the cache middleware
+	// does so when constructing its keys.
+	for _, name := range r.URL.Query()[experimentQueryParamKey] {
+		exps = append(exps, strings.TrimSpace(name))
+	}
 	return r.WithContext(experiment.NewContext(r.Context(), exps...))
 }
 

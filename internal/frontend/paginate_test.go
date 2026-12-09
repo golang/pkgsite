@@ -5,6 +5,7 @@
 package frontend
 
 import (
+	"net/http/httptest"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
@@ -86,6 +87,91 @@ func TestPagination(t *testing.T) {
 			if got := next(test.page, testLimit, test.numResults); got != test.wantNext {
 				t.Errorf("next(%d, %d, %d) = %d; want = %d",
 					test.page, testLimit, test.numResults, got, test.wantNext)
+			}
+		})
+	}
+}
+
+func TestNewPaginationParams(t *testing.T) {
+	const defaultLimit = 25
+	for _, test := range []struct {
+		name      string
+		query     string
+		wantPage  int
+		wantLimit int
+	}{
+		{
+			name:      "no params",
+			query:     "",
+			wantPage:  1,
+			wantLimit: defaultLimit,
+		},
+		{
+			name:      "valid values",
+			query:     "page=3&limit=10",
+			wantPage:  3,
+			wantLimit: 10,
+		},
+		{
+			name:      "empty values",
+			query:     "page=&limit=",
+			wantPage:  1,
+			wantLimit: defaultLimit,
+		},
+		{
+			// Values with surrounding space are not valid integers,
+			// but once we trim whitespace they are.
+			name:      "space before",
+			query:     "page=+3&limit=%2010",
+			wantPage:  3,
+			wantLimit: 10,
+		},
+		{
+			name:      "space before and after",
+			query:     "page=+3+&limit=++10++",
+			wantPage:  3,
+			wantLimit: 10,
+		},
+		{
+			name:      "only space",
+			query:     "page=+&limit=+",
+			wantPage:  1,
+			wantLimit: defaultLimit,
+		},
+		{
+			name:      "negative values",
+			query:     "page=-3&limit=-10",
+			wantPage:  1,
+			wantLimit: defaultLimit,
+		},
+		{
+			name:      "zero values",
+			query:     "page=0&limit=0",
+			wantPage:  1,
+			wantLimit: defaultLimit,
+		},
+		{
+			name:      "not a number",
+			query:     "page=x&limit=1.5",
+			wantPage:  1,
+			wantLimit: defaultLimit,
+		},
+		{
+			name:      "one valid and one invalid",
+			query:     "page=2&limit=-1",
+			wantPage:  2,
+			wantLimit: defaultLimit,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/search?"+test.query, nil)
+			got := newPaginationParams(r, defaultLimit)
+			if got.page != test.wantPage || got.limit != test.wantLimit {
+				t.Errorf("newPaginationParams(%q): got page=%d, limit=%d; want page=%d, limit=%d",
+					test.query, got.page, got.limit, test.wantPage, test.wantLimit)
+			}
+			if got.baseURL != r.URL {
+				t.Errorf("newPaginationParams(%q): baseURL = %v, want %v", test.query, got.baseURL, r.URL)
 			}
 		})
 	}
