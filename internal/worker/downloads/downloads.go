@@ -28,7 +28,14 @@ import (
 	"golang.org/x/pkgsite/internal/worker/downloads/gcsfs"
 )
 
-// Update processes all updateable download dates up to yesterday.
+// pst is Pacific Standard Time (UTC-8), which the download data exports use.
+var pst = time.FixedZone("PST", -8*60*60)
+
+// now is a var for testing.
+var now = time.Now
+
+// Update processes all updateable download dates up to yesterday in Pacific
+// Standard Time.
 func Update(ctx context.Context, db *postgres.DB, gcsURL string) (err error) {
 	defer derrors.Wrap(&err, "downloads.Update(ctx, db, %q)", gcsURL)
 
@@ -55,7 +62,7 @@ func Update(ctx context.Context, db *postgres.DB, gcsURL string) (err error) {
 		}
 	}
 
-	today := civil.DateOf(time.Now().UTC())
+	today := civil.DateOf(now().In(pst))
 	return updateDownloadInfo(ctx, db, fsys, today)
 }
 

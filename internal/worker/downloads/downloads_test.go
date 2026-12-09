@@ -527,7 +527,7 @@ func TestUpdate(t *testing.T) {
 	ctx := t.Context()
 	defer postgres.ResetTestDB(testDB, t)
 
-	today := civil.DateOf(time.Now().UTC())
+	today := civil.DateOf(time.Now().In(pst))
 	yesterday := today.AddDays(-1)
 	twoDaysAgo := today.AddDays(-2)
 
@@ -550,6 +550,42 @@ func TestUpdate(t *testing.T) {
 	gotInfos := readDBDownloads(t)
 	wantInfos := []postgres.DownloadInfo{
 		{ModulePath: "example.com/a", Date: yesterday, Downloads: 123, UniqueIPs: 45},
+	}
+	if diff := cmp.Diff(wantInfos, gotInfos); diff != "" {
+		t.Errorf("module_downloads mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestUpdateUsesPST(t *testing.T) {
+	ctx := t.Context()
+	defer postgres.ResetTestDB(testDB, t)
+
+	// 2026-10-21 03:00 UTC is 2026-10-20 19:00 PST, so today in PST is 2026-10-20
+	// and yesterday is 2026-10-19 (2026-10-20 must not be fetched yet).
+	origNow := now
+	t.Cleanup(func() { now = origNow })
+	now = func() time.Time { return time.Date(2026, 10, 21, 3, 0, 0, 0, time.UTC) }
+
+	d18 := civil.Date{Year: 2026, Month: 10, Day: 18}
+	d19 := civil.Date{Year: 2026, Month: 10, Day: 19}
+	seedSucceededRange(t, postgres.MinDownloadDate, d18)
+
+	memFS := fstest.MapFS{
+		"sub/dir/date=2026-10-19/counts-00000-of-00001.csv": &fstest.MapFile{
+			Data: []byte(validHeader + "example.com/a,,10,123,2,45\n"),
+		},
+	}
+	srv := fakestorage.NewServer("my-bucket", memFS)
+	defer srv.Close()
+	t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+
+	if err := Update(ctx, testDB, "gs://my-bucket/sub/dir"); err != nil {
+		t.Fatal(err)
+	}
+
+	gotInfos := readDBDownloads(t)
+	wantInfos := []postgres.DownloadInfo{
+		{ModulePath: "example.com/a", Date: d19, Downloads: 123, UniqueIPs: 45},
 	}
 	if diff := cmp.Diff(wantInfos, gotInfos); diff != "" {
 		t.Errorf("module_downloads mismatch (-want +got):\n%s", diff)
