@@ -225,9 +225,9 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 	// https://cloud.google.com/appengine/docs/standard/go/how-instances-are-managed#startup
 	// and for /_ah/warmup at
 	// https://cloud.google.com/appengine/docs/standard/go/configuring-warmup-requests.
-	handle("GET /_ah/", http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	handle("GET /_ah/", noStore(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		log.Infof(r.Context(), "Request made to %q", r.URL.Path)
-	}))
+	})))
 	handle("GET /static/", s.staticCacheHeaders(s.staticHandler()))
 	handle("GET /third_party/", s.staticCacheHeaders(http.StripPrefix("/third_party", http.FileServer(http.FS(s.thirdPartyFS)))))
 	handle("GET /favicon.ico", s.staticCacheHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -238,7 +238,7 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 	handle("GET /mod/", http.HandlerFunc(s.handleModuleDetailsRedirect))
 	handle("GET /pkg/", http.HandlerFunc(s.handlePackageDetailsRedirect))
 	if fetchHandler != nil {
-		handle("/fetch/", fetchHandler)
+		handle("/fetch/", noStore(fetchHandler))
 	}
 	handle("POST /play/compile", http.HandlerFunc(s.proxyPlayground))
 	handle("POST /play/fmt", http.HandlerFunc(s.handleFmt))
@@ -327,6 +327,7 @@ func (s *Server) installDebugHandlers(handle func(string, http.Handler)) {
 
 	ifDebug := func(h func(http.ResponseWriter, *http.Request)) http.HandlerFunc {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", cacheControlNoStore)
 			dbg := r.Header.Get(config.AllowDebugHeader)
 			if dbg == "" || dbg != os.Getenv("GO_DISCOVERY_DEBUG_HEADER_VALUE") {
 				http.Error(w, "not found", http.StatusNotFound)
@@ -532,6 +533,14 @@ const (
 	cacheControlStatic          = "public, max-age=3600"
 	cacheControlNoStore         = "no-store"
 )
+
+// noStore wraps h so responses emit Cache-Control: no-store.
+func noStore(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", cacheControlNoStore)
+		h.ServeHTTP(w, r)
+	})
+}
 
 // cacheControlWriter sets a default Cache-Control header on 200/206/304
 // responses when the wrapped handler has not already set one. 4xx/5xx responses
@@ -792,6 +801,7 @@ func (s *Server) PanicHandler() (_ http.HandlerFunc, err error) {
 		return nil, err
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", cacheControlNoStore)
 		w.WriteHeader(status)
 		if _, err := io.Copy(w, bytes.NewReader(buf)); err != nil {
 			log.Errorf(r.Context(), "Error copying panic template to ResponseWriter: %v", err)
@@ -833,6 +843,7 @@ func (s *Server) serveError(w http.ResponseWriter, r *http.Request, err error) {
 	if serr.ResponseText == "" {
 		serr.ResponseText = http.StatusText(serr.Status)
 	}
+	w.Header().Set("Cache-Control", cacheControlNoStore)
 	if r.Method == http.MethodPost {
 		http.Error(w, serr.ResponseText, serr.Status)
 		return
@@ -927,6 +938,7 @@ func (s *Server) servePage(ctx context.Context, w http.ResponseWriter, templateN
 	buf, err := s.renderPage(ctx, templateName, page)
 	if err != nil {
 		log.Errorf(ctx, "s.renderPage(%q, %+v): %v", templateName, page, err)
+		w.Header().Set("Cache-Control", cacheControlNoStore)
 		w.WriteHeader(http.StatusInternalServerError)
 		buf = s.errorPage
 	}

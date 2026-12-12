@@ -213,6 +213,9 @@ func (s *Server) serveUnitPage(ctx context.Context, w http.ResponseWriter, r *ht
 	}
 	latestInfo := s.GetLatestInfo(ctx, um.Path, um.ModulePath, latestUnitMeta)
 	var redirectPath string
+	if _, err := r.Cookie(cookie.AlternativeModuleFlash); err == nil {
+		w.Header().Set("Cache-Control", cacheControlNoStore)
+	}
 	redirectPath, err = cookie.Extract(w, r, cookie.AlternativeModuleFlash)
 	if err != nil {
 		// Don't fail, but don't display a banner either.

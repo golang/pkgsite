@@ -6,6 +6,7 @@ package frontend
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/google/safehtml/template"
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/api"
+	"golang.org/x/pkgsite/internal/cookie"
 	"golang.org/x/pkgsite/internal/testing/fakedatasource"
 	"golang.org/x/pkgsite/internal/testing/sample"
 	"golang.org/x/pkgsite/static"
@@ -703,4 +705,77 @@ func TestStaticCacheHeaders(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNoStoreHeaders(t *testing.T) {
+	fds := fakedatasource.New()
+	fds.MustInsertModule(t, sample.Module("example.com/mod", "v1.0.0", "pkg"))
+
+	s, err := NewServer(ServerConfig{
+		DataSourceGetter: func(context.Context) internal.DataSource { return fds },
+		TemplateFS:       template.TrustedFSFromEmbed(static.FS),
+		StaticFS:         static.FS,
+		ThirdPartyFS:     thirdparty.FS,
+		HTTPClient: &http.Client{
+			Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+			}),
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	s.Install(mux.Handle, nil, nil)
+
+	tests := []struct {
+		name     string
+		path     string
+		cookie   *http.Cookie
+		wantCode int
+	}{
+		{"400 error page", "/<em>bad</em>", nil, http.StatusBadRequest},
+		{"_ah warmup", "/_ah/warmup", nil, http.StatusOK},
+		{"debug endpoint", "/_debug/info", nil, http.StatusNotFound},
+		{
+			"AlternativeModuleFlash cookie",
+			"/example.com/mod/pkg",
+			&http.Cookie{
+				Name:  cookie.AlternativeModuleFlash,
+				Value: base64.URLEncoding.EncodeToString([]byte("alt.example.com/mod")),
+			},
+			http.StatusOK,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.cookie != nil {
+				r.AddCookie(tc.cookie)
+			}
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			if got := w.Code; got != tc.wantCode {
+				t.Fatalf("status = %d, want %d", got, tc.wantCode)
+			}
+			if got := w.Header().Get("Cache-Control"); got != cacheControlNoStore {
+				t.Errorf("Cache-Control = %q, want %q", got, cacheControlNoStore)
+			}
+		})
+	}
+
+	t.Run("panic handler", func(t *testing.T) {
+		ph, err := s.PanicHandler()
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		ph.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		if got, want := w.Code, http.StatusInternalServerError; got != want {
+			t.Fatalf("status = %d, want %d", got, want)
+		}
+		if got := w.Header().Get("Cache-Control"); got != cacheControlNoStore {
+			t.Errorf("Cache-Control = %q, want %q", got, cacheControlNoStore)
+		}
+	})
 }

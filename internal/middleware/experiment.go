@@ -108,6 +108,10 @@ func (e *Experimenter) setExperimentsForRequest(r *http.Request) *http.Request {
 // Requests from empty ip addresses are never enrolled.
 // All requests from the same IP will be enrolled in the same set of
 // experiments.
+//
+// Note: partial IP-based rollouts (0 < Rollout < 100) do not split traffic
+// behind a shared downstream CDN cache unless Cache-Control is disabled or
+// bypassed on affected routes.
 func shouldSetExperiment(r *http.Request, e *internal.Experiment) bool {
 	if e.Rollout == 0 {
 		return false

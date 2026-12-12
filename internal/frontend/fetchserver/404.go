@@ -111,6 +111,7 @@ func (s *FetchServer) ServePathNotFoundPage(w http.ResponseWriter, r *http.Reque
 			return serrors.ErrUnitNotFoundWithoutFetch
 		}
 		u := versions.ConstructUnitURL(fr.goModPath, fr.goModPath, version.Latest)
+		w.Header().Set("Cache-Control", "no-store")
 		cookie.Set(w, cookie.AlternativeModuleFlash, fullPath, u)
 		http.Redirect(w, r, u, http.StatusFound)
 		return nil
