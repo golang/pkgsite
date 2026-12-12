@@ -665,3 +665,42 @@ func main() {}
 		})
 	}
 }
+
+func TestStaticCacheHeaders(t *testing.T) {
+	_, handler := newTestServer(t, nil)
+
+	tests := []struct {
+		name     string
+		method   string
+		path     string
+		wantCode int
+		wantCC   string
+	}{
+		{"versioned static asset", http.MethodGet, "/static/shared/icon/favicon.ico?version=2026-12-11", http.StatusOK, cacheControlStaticVersioned},
+		{"versioned static asset HEAD", http.MethodHead, "/static/shared/icon/favicon.ico?version=2026-12-11", http.StatusOK, cacheControlStaticVersioned},
+		{"unversioned static asset", http.MethodGet, "/static/shared/icon/favicon.ico", http.StatusOK, cacheControlStatic},
+		{"blank version treated as unversioned", http.MethodGet, "/static/shared/icon/favicon.ico?version=+", http.StatusOK, cacheControlStatic},
+		{"missing static asset gets no-store", http.MethodGet, "/static/does-not-exist.css?version=2026-12-11", http.StatusNotFound, cacheControlNoStore},
+		{"directory redirect not cached", http.MethodGet, "/static/shared/icon", http.StatusMovedPermanently, ""},
+		{"third_party asset", http.MethodGet, "/third_party/dialog-polyfill/dialog-polyfill.js", http.StatusOK, cacheControlStatic},
+		{"third_party ignores version param", http.MethodGet, "/third_party/dialog-polyfill/dialog-polyfill.js?version=1", http.StatusOK, cacheControlStatic},
+		{"favicon", http.MethodGet, "/favicon.ico", http.StatusOK, cacheControlStatic},
+		{"robots.txt", http.MethodGet, "/robots.txt", http.StatusOK, cacheControlStatic},
+		{"opensearch.xml", http.MethodGet, "/opensearch.xml", http.StatusOK, cacheControlStatic},
+		{"openapi.yaml", http.MethodGet, "/v1/openapi.yaml", http.StatusOK, cacheControlStatic},
+		{"badge svg", http.MethodGet, "/badge/net/http.svg", http.StatusOK, cacheControlStatic},
+		{"POST to static route uncached", http.MethodPost, "/robots.txt", http.StatusOK, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+			if got := w.Code; got != tc.wantCode {
+				t.Fatalf("%s %s: status = %d, want %d", tc.method, tc.path, got, tc.wantCode)
+			}
+			if got := w.Header().Get("Cache-Control"); got != tc.wantCC {
+				t.Errorf("%s %s: Cache-Control = %q, want %q", tc.method, tc.path, got, tc.wantCC)
+			}
+		})
+	}
+}
