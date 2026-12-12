@@ -16,6 +16,7 @@ import (
 	"net/http"
 	hpprof "net/http/pprof"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/api"
 	"golang.org/x/pkgsite/internal/config"
+	"golang.org/x/pkgsite/internal/cookie"
 	"golang.org/x/pkgsite/internal/derrors"
 	"golang.org/x/pkgsite/internal/experiment"
 	pagepkg "golang.org/x/pkgsite/internal/frontend/page"
@@ -203,6 +205,12 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 		searchHandler = cacher.Cache("search", searchTTL, authValues)(searchHandler)
 		vulnHandler = cacher.Cache("vuln", vulnTTL, authValues)(vulnHandler)
 	}
+	withCC := func(cc string, h http.Handler) http.Handler {
+		return s.withCacheControl(func(*http.Request) string { return cc }, authValues, h)
+	}
+	detailHandler = s.withCacheControl(htmlDetailsCacheControl, authValues, detailHandler)
+	searchHandler = withCC(cacheControlHTMLMutable, searchHandler)
+	vulnHandler = withCC(cacheControlHTMLMutable, vulnHandler)
 	cacheAPI := func(name string, ttl func(*http.Request) time.Duration, f func(http.ResponseWriter, *http.Request, internal.DataSource) error) http.Handler {
 		var h http.Handler = s.apiHandler(f)
 		if cacher != nil {
@@ -225,12 +233,22 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 	// https://cloud.google.com/appengine/docs/standard/go/how-instances-are-managed#startup
 	// and for /_ah/warmup at
 	// https://cloud.google.com/appengine/docs/standard/go/configuring-warmup-requests.
-	handle("GET /_ah/", noStore(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	handle("GET /_ah/", withCC(cacheControlNoStore, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		log.Infof(r.Context(), "Request made to %q", r.URL.Path)
 	})))
-	handle("GET /static/", s.staticCacheHeaders(s.staticHandler()))
-	handle("GET /third_party/", s.staticCacheHeaders(http.StripPrefix("/third_party", http.FileServer(http.FS(s.thirdPartyFS)))))
-	handle("GET /favicon.ico", s.staticCacheHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// Templates append a ?version=... query parameter (the app's deploy version)
+	// to /static/ URLs so each deploy produces a distinct URL and bypasses stale
+	// cached assets from earlier deploys. Because those versioned URLs change on
+	// every deploy, requests with a non-empty version parameter receive a 24h
+	// max-age; all other /static/ requests receive 1h.
+	handle("GET /static/", s.withCacheControl(func(r *http.Request) string {
+		if strings.TrimSpace(r.URL.Query().Get("version")) != "" {
+			return cacheControlStaticVersioned
+		}
+		return cacheControlStatic
+	}, authValues, s.staticHandler()))
+	handle("GET /third_party/", withCC(cacheControlStatic, http.StripPrefix("/third_party", http.FileServer(http.FS(s.thirdPartyFS)))))
+	handle("GET /favicon.ico", withCC(cacheControlStatic, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveFileFS(w, r, s.staticFS, "shared/icon/favicon.ico")
 	})))
 
@@ -238,24 +256,24 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 	handle("GET /mod/", http.HandlerFunc(s.handleModuleDetailsRedirect))
 	handle("GET /pkg/", http.HandlerFunc(s.handlePackageDetailsRedirect))
 	if fetchHandler != nil {
-		handle("/fetch/", noStore(fetchHandler))
+		handle("/fetch/", withCC(cacheControlNoStore, fetchHandler))
 	}
 	handle("POST /play/compile", http.HandlerFunc(s.proxyPlayground))
 	handle("POST /play/fmt", http.HandlerFunc(s.handleFmt))
 	handle("/play/share", http.HandlerFunc(s.proxyPlayground))
 	handle("GET /search", searchHandler)
 	handle("POST /search-click", http.HandlerFunc(s.handleSearchClick))
-	handle("GET /search-help", s.staticPageHandler("search-help", "Search Help"))
-	handle("GET /license-policy", s.licensePolicyHandler())
-	handle("GET /about", s.staticPageHandler("about", "About"))
-	handle("GET /badge/{$}", http.HandlerFunc(s.badgeHandler))
-	handle("GET /badge/", s.staticCacheHeaders(http.HandlerFunc(s.badgeHandler)))
+	handle("GET /search-help", withCC(cacheControlHTMLMutable, s.staticPageHandler("search-help", "Search Help")))
+	handle("GET /license-policy", withCC(cacheControlHTMLMutable, s.licensePolicyHandler()))
+	handle("GET /about", withCC(cacheControlHTMLMutable, s.staticPageHandler("about", "About")))
+	handle("GET /badge/{$}", withCC(cacheControlHTMLMutable, http.HandlerFunc(s.badgeHandler)))
+	handle("GET /badge/", withCC(cacheControlStatic, http.HandlerFunc(s.badgeHandler)))
 	handle("GET /C", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Package "C" is a special case: redirect to /cmd/cgo.
 		// (This is what golang.org/C does.)
 		http.Redirect(w, r, "/cmd/cgo", http.StatusMovedPermanently)
 	}))
-	handle("GET /golang.org/x", s.staticPageHandler("subrepo", "Sub-repositories"))
+	handle("GET /golang.org/x", withCC(cacheControlHTMLMutable, s.staticPageHandler("subrepo", "Sub-repositories")))
 	handle("GET /files/", http.StripPrefix("/files", s.fileMux))
 	handle("GET /vuln/", vulnHandler)
 	handle("GET /v1/package/", cacheAPI("api-details", apiDetailsTTL, api.ServePackage))
@@ -268,7 +286,7 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 	// defaultTTL (10m) once downstream CDN caching is enabled.
 	handle("GET /v1/search", cacheAPI("api-search", searchTTL, api.ServeSearch))
 	handle("GET /v1/vulns/", cacheAPI("api-vuln", vulnTTL, api.ServeVulnerabilities(s.vulnClient)))
-	handle("GET /v1/api", s.apiDocHandler())
+	handle("GET /v1/api", withCC(cacheControlHTMLMutable, s.apiDocHandler()))
 	apiRedirect := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/v1/api", http.StatusFound)
 	})
@@ -297,8 +315,8 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 		api.ServeError(w, r, api.BadRequest("unknown API endpoint",
 			"GET /v1/api at this host and port and read the documentation"))
 	}))
-	handle("GET /v1/openapi.yaml", s.staticCacheHeaders(s.openAPISpecHandler()))
-	handle("/opensearch.xml", s.staticCacheHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handle("GET /v1/openapi.yaml", withCC(cacheControlStatic, s.openAPISpecHandler()))
+	handle("/opensearch.xml", withCC(cacheControlStatic, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveFileFS(w, r, s.staticFS, "shared/opensearch.xml")
 	})))
 	handle("/", detailHandler)
@@ -308,7 +326,7 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 		handle("/search-stats/",
 			stats.Stats()(http.StripPrefix("/search-stats", s.errorHandler(s.serveSearch))))
 	}
-	handle("/robots.txt", s.staticCacheHeaders(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handle("/robots.txt", withCC(cacheControlStatic, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		http.ServeContent(w, r, "", time.Time{}, strings.NewReader(`User-agent: *
 Disallow: /search?*
@@ -455,6 +473,12 @@ func apiDetailsTTL(r *http.Request) time.Duration {
 	return shortTTL
 }
 
+// isImmutableVersion reports whether v names an explicit immutable version
+// rather than empty, "latest", or a mutable branch.
+func isImmutableVersion(v string) bool {
+	return !(v == "" || v == version.Latest || internal.DefaultBranches[v] || stdlib.SupportedBranches[v])
+}
+
 // isImmutableAPIVersion reports whether r targets a /v1/ endpoint whose
 // response is immutable for the requested version query parameter.
 func isImmutableAPIVersion(r *http.Request) bool {
@@ -463,8 +487,7 @@ func isImmutableAPIVersion(r *http.Request) bool {
 		strings.HasPrefix(r.URL.Path, "/v1/imported-by/") {
 		return false
 	}
-	v := strings.TrimSpace(r.URL.Query().Get("version"))
-	return !(v == "" || v == version.Latest || internal.DefaultBranches[v] || stdlib.SupportedBranches[v])
+	return isImmutableVersion(strings.TrimSpace(r.URL.Query().Get("version")))
 }
 
 func detailsTTLForPath(ctx context.Context, urlPath, tab string) time.Duration {
@@ -526,93 +549,106 @@ func vulnTTL(r *http.Request) time.Duration {
 	return defaultTTL
 }
 
-// HTTP Cache-Control directives for downstream (CDN/browser) caches.
-// These are independent of the server-side Redis *TTL constants above.
+// HTTP Cache-Control header values for downstream caches (Cloud CDN and browsers).
+//
+// These are intentionally separate from the server-side Redis *TTL constants
+// above. Redis TTLs balance Postgres load against our own Redis memory limit
+// and can be invalidated on deploy; downstream caches manage their own memory
+// and are shared across users by URL.
+//
+//   - Pinned detail pages (cacheControlHTMLImmutable vs. longTTL): cached
+//     longer downstream since CDN/browsers don't share Redis's memory cap,
+//     but still bounded so UI deploys and module exclusions take effect.
+//   - Search (cacheControlHTMLMutable vs. symbolSearchTTL/slowSymbolSearchTTL):
+//     cached much shorter downstream so CDN/browsers don't serve stale search
+//     results or old templates across deploys, while Redis still shields
+//     Postgres on misses.
 const (
-	cacheControlStaticVersioned = "public, max-age=86400"
-	cacheControlStatic          = "public, max-age=3600"
+	cacheControlStaticVersioned = "public, max-age=86400" // 1 day
+	cacheControlStatic          = "public, max-age=3600"  // 1 hour
+	cacheControlHTMLMutable     = "public, max-age=600"   // 10 minutes
+	cacheControlHTMLImmutable   = "public, max-age=3600"  // 1 hour
 	cacheControlNoStore         = "no-store"
 )
 
-// noStore wraps h so responses emit Cache-Control: no-store.
-func noStore(h http.Handler) http.Handler {
+// withCacheControl wraps h to emit Cache-Control headers using policy(r).
+// It must wrap cacher.Cache when used on cached handlers, because cacher.Cache
+// replays only response bodies.
+//
+// When policy returns cacheControlNoStore, it is set unconditionally on all
+// responses. Otherwise, on GET and HEAD requests outside devMode and localMode,
+// requests with user-specific or cache-bypassing state (flash cookie,
+// authorized cache-bypass header, or ?experiment= override) receive no-store;
+// all other responses use cacheControlWriter to set policy(r) on 200/206/304,
+// no-store on 4xx/5xx, and leave redirects unchanged (preserving any
+// Cache-Control header already set by h).
+func (s *Server) withCacheControl(policy func(*http.Request) string, authValues []string, h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", cacheControlNoStore)
-		h.ServeHTTP(w, r)
+		cc := policy(r)
+		if cc == cacheControlNoStore {
+			w.Header().Set("Cache-Control", cacheControlNoStore)
+			h.ServeHTTP(w, r)
+			return
+		}
+		if s.devMode || s.localMode || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
+			h.ServeHTTP(w, r)
+			return
+		}
+		_, flashErr := r.Cookie(cookie.AlternativeModuleFlash)
+		authVal := r.Header.Get(config.BypassCacheAuthHeader)
+		if flashErr == nil || (authVal != "" && slices.Contains(authValues, authVal)) || r.URL.Query().Has("experiment") {
+			w.Header().Set("Cache-Control", cacheControlNoStore)
+			h.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("Cache-Control", cc)
+		h.ServeHTTP(cacheControlWriter{w, cc}, r)
 	})
 }
 
-// cacheControlWriter sets a default Cache-Control header on 200/206/304
-// responses when the wrapped handler has not already set one. 4xx/5xx responses
-// default to no-store; redirects are left unchanged.
+// htmlDetailsCacheControl returns the Cache-Control header value for HTML detail
+// pages: immutable TTL for pinned module/stdlib versions on non-mutable tabs,
+// mutable TTL otherwise.
+func htmlDetailsCacheControl(r *http.Request) string {
+	if r.URL.Path == "/" {
+		return cacheControlHTMLMutable
+	}
+	switch unitTab(r) {
+	case tabMain, tabImports, tabLicenses:
+	default:
+		return cacheControlHTMLMutable
+	}
+	info, err := urlinfo.ExtractURLPathInfo(r.URL.Path)
+	if err != nil || !isImmutableVersion(info.RequestedVersion) {
+		return cacheControlHTMLMutable
+	}
+	return cacheControlHTMLImmutable
+}
+
+// cacheControlWriter adjusts a pre-set Cache-Control header on non-cacheable
+// status codes (replacing it with no-store on 4xx/5xx and deleting it on
+// redirects), unless the wrapped handler already changed the header.
 type cacheControlWriter struct {
 	http.ResponseWriter
-	cacheControl string
-	wroteHeader  bool
+	defaultCC string
 }
 
-func (w *cacheControlWriter) setDefault(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.wroteHeader = true
-	if w.Header().Get("Cache-Control") != "" {
-		return
-	}
-	switch {
-	case code == http.StatusOK, code == http.StatusPartialContent, code == http.StatusNotModified:
-		w.Header().Set("Cache-Control", w.cacheControl)
-	case code >= http.StatusBadRequest:
-		w.Header().Set("Cache-Control", cacheControlNoStore)
-	}
-}
-
-func (w *cacheControlWriter) WriteHeader(code int) {
-	if code >= 200 {
-		w.setDefault(code)
+func (w cacheControlWriter) WriteHeader(code int) {
+	if code >= 200 && code != http.StatusOK && code != http.StatusPartialContent && code != http.StatusNotModified {
+		cur := w.Header().Get("Cache-Control")
+		if code >= http.StatusBadRequest {
+			if cur == "" || cur == w.defaultCC {
+				w.Header().Set("Cache-Control", cacheControlNoStore)
+			}
+		} else if cur == w.defaultCC {
+			w.Header().Del("Cache-Control")
+		}
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
 
-func (w *cacheControlWriter) Write(b []byte) (int, error) {
-	// Set the header without calling WriteHeader so the underlying
-	// ResponseWriter can still sniff Content-Type from b.
-	w.setDefault(http.StatusOK)
-	return w.ResponseWriter.Write(b)
-}
-
-func (w *cacheControlWriter) Unwrap() http.ResponseWriter {
+func (w cacheControlWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
-}
-
-func serveWithCacheControl(w http.ResponseWriter, r *http.Request, h http.Handler, cc string) {
-	cw := &cacheControlWriter{ResponseWriter: w, cacheControl: cc}
-	h.ServeHTTP(cw, r)
-	// Handle implicit 200 OK when h writes neither a status nor a body.
-	cw.setDefault(http.StatusOK)
-}
-
-// staticCacheHeaders wraps h to emit Cache-Control headers for static assets.
-// Templates append a ?version=... query parameter (the app's deploy version)
-// to /static/ URLs so each deploy produces a distinct URL and bypasses stale
-// cached assets from earlier deploys. Because those versioned /static/ URLs
-// change on every deploy, they receive a 24h max-age; all other static assets
-// receive 1h. Omitted in devMode and localMode.
-func (s *Server) staticCacheHeaders(h http.Handler) http.Handler {
-	if s.devMode || s.localMode {
-		return h
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			h.ServeHTTP(w, r)
-			return
-		}
-		cc := cacheControlStatic
-		if strings.HasPrefix(r.URL.Path, "/static/") && strings.TrimSpace(r.URL.Query().Get("version")) != "" {
-			cc = cacheControlStaticVersioned
-		}
-		serveWithCacheControl(w, r, h, cc)
-	})
 }
 
 // apiCacheHeaders sets the default JSON and Cache-Control headers for cached

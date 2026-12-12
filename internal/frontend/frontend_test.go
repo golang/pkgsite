@@ -19,6 +19,7 @@ import (
 	"github.com/google/safehtml/template"
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/api"
+	"golang.org/x/pkgsite/internal/config"
 	"golang.org/x/pkgsite/internal/cookie"
 	"golang.org/x/pkgsite/internal/testing/fakedatasource"
 	"golang.org/x/pkgsite/internal/testing/sample"
@@ -778,4 +779,85 @@ func TestNoStoreHeaders(t *testing.T) {
 			t.Errorf("Cache-Control = %q, want %q", got, cacheControlNoStore)
 		}
 	})
+}
+
+func TestHTMLDetailsCacheControl(t *testing.T) {
+	tests := []struct {
+		path string
+		want string
+	}{
+		{"/", cacheControlHTMLMutable},
+		{"/example.com/mod/pkg", cacheControlHTMLMutable},
+		{"/example.com/mod@v1.2.3/pkg", cacheControlHTMLImmutable},
+		{"/example.com/mod@v1.2.3/pkg?tab=+imports+", cacheControlHTMLImmutable},
+		{"/example.com/mod@v1.2.3/pkg?tab=versions", cacheControlHTMLMutable},
+		{"/example.com/mod@master/pkg", cacheControlHTMLMutable},
+		{"/net/http@go1.23.0", cacheControlHTMLImmutable},
+		{"/net/http@master", cacheControlHTMLMutable},
+	}
+	for _, tc := range tests {
+		if got := htmlDetailsCacheControl(mustRequest(tc.path, t)); got != tc.want {
+			t.Errorf("htmlDetailsCacheControl(%q) = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestHTMLCacheHeaders(t *testing.T) {
+	s, _ := newTestServer(t, nil)
+	cacher := fakeCacher{
+		"/example.com/mod@v1.0.0/pkg": []byte("<html>pinned</html>"),
+		"/vuln/":                      []byte("<html>vulns</html>"),
+	}
+	mux := http.NewServeMux()
+	s.Install(mux.Handle, cacher, []string{"valid-bypass-token"})
+
+	// Verify miss then hit on "/" both emit Cache-Control and sniff Content-Type.
+	for i := range 2 {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		res := w.Result()
+		if res.StatusCode != http.StatusOK || res.Header.Get("Cache-Control") != cacheControlHTMLMutable || res.Header.Get("Content-Type") != "text/html; charset=utf-8" {
+			t.Fatalf("req %d: status=%d Cache-Control=%q Content-Type=%q", i, res.StatusCode, res.Header.Get("Cache-Control"), res.Header.Get("Content-Type"))
+		}
+		if _, ok := cacher["/"]; !ok {
+			t.Fatal("expected cache to be populated")
+		}
+	}
+
+	tests := []struct {
+		name     string
+		path     string
+		setup    func(*http.Request)
+		wantCode int
+		wantCC   string
+	}{
+		{"about", "/about", nil, http.StatusOK, cacheControlHTMLMutable},
+		{"badge html", "/badge/", nil, http.StatusOK, cacheControlHTMLMutable},
+		{"badge svg keeps static ttl", "/badge/net/http.svg", nil, http.StatusOK, cacheControlStatic},
+		{"search", "/search?q=pkg", nil, http.StatusOK, cacheControlHTMLMutable},
+		{"pinned detail hit", "/example.com/mod@v1.0.0/pkg", nil, http.StatusOK, cacheControlHTMLImmutable},
+		{"vuln hit", "/vuln/", nil, http.StatusOK, cacheControlHTMLMutable},
+		{"vuln error", "/vuln/list", nil, http.StatusFailedDependency, cacheControlNoStore},
+		{"redirect uncached", "/search", nil, http.StatusFound, ""},
+		{"experiment bypass", "/about?experiment=vector-search", nil, http.StatusOK, cacheControlNoStore},
+		{"flash cookie bypass", "/", func(r *http.Request) { r.AddCookie(&http.Cookie{Name: cookie.AlternativeModuleFlash, Value: "x"}) }, http.StatusOK, cacheControlNoStore},
+		{"authorized bypass", "/", func(r *http.Request) { r.Header.Set(config.BypassCacheAuthHeader, "valid-bypass-token") }, http.StatusOK, cacheControlNoStore},
+		{"unauthorized bypass", "/", func(r *http.Request) { r.Header.Set(config.BypassCacheAuthHeader, "invalid") }, http.StatusOK, cacheControlHTMLMutable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			if tc.setup != nil {
+				tc.setup(r)
+			}
+			w := httptest.NewRecorder()
+			mux.ServeHTTP(w, r)
+			if w.Code != tc.wantCode {
+				t.Fatalf("GET %s: status = %d, want %d", tc.path, w.Code, tc.wantCode)
+			}
+			if got := w.Header().Get("Cache-Control"); got != tc.wantCC {
+				t.Errorf("GET %s: Cache-Control = %q, want %q", tc.path, got, tc.wantCC)
+			}
+		})
+	}
 }
