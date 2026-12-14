@@ -250,6 +250,21 @@
           See our <a href="https://pkg.go.dev/license-policy">license policy</a> for more information.
         </p>
 
+        <h2 id="download-statistics">Download statistics</h2>
+        <p>
+          Module download statistics displayed on pkg.go.dev are computed daily
+          from successful downloads of public Go modules served by
+          <a href="https://proxy.golang.org">proxy.golang.org</a>
+          and are retained in aggregated form by Google.
+          Because the <code>go</code> command caches modules locally while
+          automated CI systems may fetch modules repeatedly without caching,
+          these figures reflect proxy download volume rather than exact counts
+          of unique users.
+          For details on what proxy.golang.org logs and how to opt out using
+          <code>GOPROXY=direct</code> or <code>GOPRIVATE</code>, see
+          <a href="https://proxy.golang.org/privacy">https://proxy.golang.org/privacy</a>.
+        </p>
+
         <h2 id="feedback">Feedback</h2>
         <p>
           Share your ideas, feature requests, and bugs on the
