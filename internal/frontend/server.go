@@ -202,7 +202,7 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 		// with a handler that rewrites the URL in a way that could cause key
 		// collisions, like http.StripPrefix.
 		detailHandler = cacher.Cache("details", detailsTTL, authValues)(detailHandler)
-		searchHandler = cacher.Cache("search", searchTTL, authValues)(searchHandler)
+		searchHandler = cacher.Cache("search", searchTTL(false), authValues)(searchHandler)
 		vulnHandler = cacher.Cache("vuln", vulnTTL, authValues)(vulnHandler)
 	}
 	withCC := func(cc string, h http.Handler) http.Handler {
@@ -282,9 +282,7 @@ func (s *Server) Install(handle func(string, http.Handler), cacher Cacher, authV
 	handle("GET /v1/module/", cacheAPI("api-details", apiDetailsTTL, api.ServeModule))
 	handle("GET /v1/versions/", cacheAPI("api-details", apiDetailsTTL, api.ServeModuleVersions))
 	handle("GET /v1/packages/", cacheAPI("api-details", apiDetailsTTL, api.ServeModulePackages))
-	// TODO: Shorten the Redis TTL for non-symbol API package searches to
-	// defaultTTL (10m) once downstream CDN caching is enabled.
-	handle("GET /v1/search", cacheAPI("api-search", searchTTL, api.ServeSearch))
+	handle("GET /v1/search", cacheAPI("api-search", searchTTL(true), api.ServeSearch))
 	handle("GET /v1/vulns/", cacheAPI("api-vuln", vulnTTL, api.ServeVulnerabilities(s.vulnClient)))
 	handle("GET /v1/api", withCC(cacheControlHTMLMutable, s.apiDocHandler()))
 	apiRedirect := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -531,17 +529,27 @@ var slowSymbolSearches = map[string]bool{
 	"baseclient.subscriptionid":      true,
 }
 
-// searchTTL assigns the cache TTL for search requests.
-func searchTTL(r *http.Request) time.Duration {
-	q := strings.TrimSpace(r.URL.Query().Get("symbol"))
-	if q == "" && searchMode(r) == searchModeSymbol {
-		q, _ = searchQueryAndFilters(r)
+// searchTTL returns a cache TTL function for HTML search or /v1/search requests.
+func searchTTL(isAPI bool) func(*http.Request) time.Duration {
+	return func(r *http.Request) time.Duration {
+		var sym string
+		if isAPI {
+			var params api.SearchParams
+			if err := api.ParseParams(r.URL.Query(), &params); err == nil {
+				sym = params.Symbol
+			}
+		} else if searchMode(r) == searchModeSymbol {
+			sym, _ = searchQueryAndFilters(r)
+		}
+		if sym == "" {
+			return defaultTTL
+		}
+		if slowSymbolSearches[strings.ToLower(sym)] {
+			// Slow searches should be computed on deploy. Cache them for a long time.
+			return slowSymbolSearchTTL
+		}
+		return symbolSearchTTL
 	}
-	if slowSymbolSearches[strings.ToLower(q)] {
-		// Slow searches should be computed on deploy. Cache them for a long time.
-		return slowSymbolSearchTTL
-	}
-	return symbolSearchTTL
 }
 
 // vulnTTL assigns the cache TTL for vuln requests.

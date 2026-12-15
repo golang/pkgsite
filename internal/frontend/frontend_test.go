@@ -145,20 +145,26 @@ func TestAPIDetailsTTL(t *testing.T) {
 
 func TestSearchTTL(t *testing.T) {
 	tests := []struct {
-		path string
-		want time.Duration
+		isAPI bool
+		path  string
+		want  time.Duration
 	}{
-		{"/search?q=http&m=package", symbolSearchTTL},
-		{"/search?q=New&m=symbol", slowSymbolSearchTTL},
-		{"/v1/search?q=http", symbolSearchTTL},
-		{"/v1/search?q=http&symbol=ListenAndServe", symbolSearchTTL},
-		{"/v1/search?q=http&symbol=New", slowSymbolSearchTTL},
-		{"/v1/search?symbol=client", slowSymbolSearchTTL},
+		{false, "/search?q=http", defaultTTL},
+		{false, "/search?q=http&m=package", defaultTTL},
+		{false, "/search?q=ListenAndServe&m=symbol", symbolSearchTTL},
+		{false, "/search?q=New&m=symbol", slowSymbolSearchTTL},
+		{true, "/v1/search?q=http", defaultTTL},
+		{true, "/v1/search?q=http&symbol=+", defaultTTL},
+		{true, "/v1/search?q=http&m=symbol", defaultTTL},
+		{true, "/v1/search?q=http&symbol=ListenAndServe", symbolSearchTTL},
+		{true, "/v1/search?q=http&symbol=New", slowSymbolSearchTTL},
+		{true, "/v1/search?q=http&symbol=+New+", slowSymbolSearchTTL},
+		{true, "/v1/search?symbol=client", slowSymbolSearchTTL},
 	}
 	for _, test := range tests {
 		r := mustRequest(test.path, t)
-		if got := searchTTL(r); got != test.want {
-			t.Errorf("searchTTL(%q) = %v, want %v", test.path, got, test.want)
+		if got := searchTTL(test.isAPI)(r); got != test.want {
+			t.Errorf("searchTTL(%t)(%q) = %v, want %v", test.isAPI, test.path, got, test.want)
 		}
 	}
 }
