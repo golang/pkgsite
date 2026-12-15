@@ -26,6 +26,7 @@ import (
 	"golang.org/x/pkgsite/internal/log"
 	"golang.org/x/pkgsite/internal/postgres"
 	"golang.org/x/pkgsite/internal/worker/downloads/gcsfs"
+	"google.golang.org/api/googleapi"
 )
 
 // pst is Pacific Standard Time (UTC-8), which the download data exports use.
@@ -69,6 +70,10 @@ func Update(ctx context.Context, db *postgres.DB, gcsURL string) (err error) {
 // maxDatesPerRun caps the number of dates processed in a single updateDownloadInfo call.
 const maxDatesPerRun = 10
 
+// maxRetryDays is the number of days after a data date at which failures are
+// recorded as permanent and no longer retried.
+const maxRetryDays = 30
+
 // updateDownloadInfo processes up to maxDatesPerRun updateable download dates,
 // starting with the most recent.
 func updateDownloadInfo(ctx context.Context, db *postgres.DB, fsys fs.FS, today civil.Date) (err error) {
@@ -89,7 +94,7 @@ func updateDownloadInfo(ctx context.Context, db *postgres.DB, fsys fs.FS, today 
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(errs, err)...)
 		}
-		if err := updateDownloadInfoForDate(ctx, db, fsys, d); err != nil {
+		if err := updateDownloadInfoForDate(ctx, db, fsys, d, today); err != nil {
 			errs = append(errs, err)
 			if ctx.Err() != nil {
 				return errors.Join(errs...)
@@ -118,24 +123,22 @@ func updateDownloadInfo(ctx context.Context, db *postgres.DB, fsys fs.FS, today 
 
 // updateDownloadInfoForDate reads download counts for date from fsys, writes them
 // to the module_downloads table, and updates the module_download_states table.
-func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS, date civil.Date) (err error) {
-	defer derrors.Wrap(&err, "updateDownloadInfoForDate(ctx, db, fsys, %s)", date)
+// Failures occurring at least maxRetryDays after date are recorded as permanent.
+func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS, date, today civil.Date) (err error) {
+	defer derrors.Wrap(&err, "updateDownloadInfoForDate(ctx, db, fsys, %s, %s)", date, today)
 
 	log.Infof(ctx, "updating download info for %s", date)
 
 	run := func() (int, error) {
 		infos, err := readDownloadInfo(ctx, fsys, date)
 		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return http.StatusNotFound, err
-			}
-			return derrors.ToStatus(err), err
+			return errorStatus(err), err
 		}
 		if len(infos) == 0 {
 			return http.StatusNotFound, errors.New("no download records")
 		}
 		if err := db.UpsertModuleDownloads(ctx, infos); err != nil {
-			return derrors.ToStatus(err), err
+			return errorStatus(err), err
 		}
 		return http.StatusOK, nil
 	}
@@ -152,9 +155,24 @@ func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS,
 	var errMsg string
 	if runErr != nil {
 		errMsg = runErr.Error()
+		if today.DaysSince(date) >= maxRetryDays {
+			status = derrors.ToStatus(derrors.PermanentFailure)
+		}
 	}
 	stateErr := db.UpsertModuleDownloadState(ctx, date, status, errMsg)
 	return errors.Join(runErr, stateErr)
+}
+
+// errorStatus returns the HTTP or derrors status code to record for err.
+func errorStatus(err error) int {
+	if errors.Is(err, fs.ErrNotExist) {
+		return http.StatusNotFound
+	}
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) && gerr.Code != 0 && (gerr.Code < 200 || gerr.Code >= 300) {
+		return gerr.Code
+	}
+	return derrors.ToStatus(err)
 }
 
 // readDownloadInfo reads all CSV shards in fsys for date and returns the

@@ -26,7 +26,7 @@ const downloadHistoryWeeks = 52
 var MinDownloadDate = civil.Date{Year: 2025, Month: 11, Day: 1}
 
 // failureRetryAge is the minimum age of a failed download state before it is retried.
-const failureRetryAge = 48 * time.Hour
+const failureRetryAge = 18 * time.Hour
 
 // DownloadInfo holds daily download and unique IP counts for a module.
 type DownloadInfo struct {
@@ -62,7 +62,7 @@ func (db *DB) UpsertModuleDownloadState(ctx context.Context, date civil.Date, st
 // UpdateableDownloadDates returns the slice of dates eligible for download ingestion,
 // ordered from most recent to oldest: all dates from MinDownloadDate through yesterday
 // (today - 1 day) that are either missing from module_download_states or failed
-// (status != 200) with updated_at older than failureRetryAge.
+// (status != 200 and not permanently failed) with updated_at older than failureRetryAge.
 // It returns a derrors.InvalidArgument error if today is invalid.
 func (db *DB) UpdateableDownloadDates(ctx context.Context, today civil.Date) (_ []civil.Date, err error) {
 	defer derrors.WrapStack(&err, "UpdateableDownloadDates(ctx, %s)", today)
@@ -80,10 +80,15 @@ func (db *DB) UpdateableDownloadDates(ctx context.Context, today civil.Date) (_ 
 		) AS d
 		LEFT JOIN module_download_states s ON s.date = d::date
 		WHERE s.date IS NULL
-		   OR (s.status != 200 AND s.updated_at < CURRENT_TIMESTAMP - make_interval(secs => $3))
+		   OR (s.status NOT IN (200, $4) AND s.updated_at < CURRENT_TIMESTAMP - make_interval(secs => $3))
 		ORDER BY d DESC
 	`
-	return database.Collect1[civil.Date](ctx, db.db, query, MinDownloadDate.In(time.UTC), today.In(time.UTC), failureRetryAge.Seconds())
+	return database.Collect1[civil.Date](ctx, db.db, query,
+		MinDownloadDate.In(time.UTC),
+		today.In(time.UTC),
+		failureRetryAge.Seconds(),
+		derrors.ToStatus(derrors.PermanentFailure),
+	)
 }
 
 // LatestDownloadDate returns the most recent date with status 200 in

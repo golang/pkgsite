@@ -70,6 +70,9 @@ var (
 	// VulnDBError is used to capture non-actionable server errors returned from vulndb.
 	VulnDBError = errors.New("vulndb error")
 
+	// PermanentFailure indicates an error that will not be retried.
+	PermanentFailure = errors.New("permanent failure")
+
 	// PackageBuildContextNotSupported indicates that the build context for the
 	// package is not supported.
 	PackageBuildContextNotSupported = errors.New("package build context not supported")
@@ -137,9 +140,10 @@ var codes = []struct {
 	{ModuleTooLarge, 492},
 	{Cleaned, 493},
 
-	{ProxyTimedOut, 550}, // not a real code
-	{ProxyError, 551},    // not a real code
-	{VulnDBError, 552},   // not a real code
+	{ProxyTimedOut, 550},    // not a real code
+	{ProxyError, 551},       // not a real code
+	{VulnDBError, 552},      // not a real code
+	{PermanentFailure, 590}, // not a real code
 	// 52x and 54x errors represents modules that need to be reprocessed, and the
 	// previous status code the module had. Note that the status code
 	// matters for determining reprocessing order.

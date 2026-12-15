@@ -84,7 +84,10 @@ func TestUpdateableDownloadDates(t *testing.T) {
 	d6 := civil.Date{Year: 2025, Month: 11, Day: 6}
 	d7 := civil.Date{Year: 2025, Month: 11, Day: 7}
 	d8 := civil.Date{Year: 2025, Month: 11, Day: 8}
-	today := civil.Date{Year: 2025, Month: 11, Day: 9}
+	d9 := civil.Date{Year: 2025, Month: 11, Day: 9}
+	d10 := civil.Date{Year: 2025, Month: 11, Day: 10}
+	d11 := civil.Date{Year: 2025, Month: 11, Day: 11}
+	today := civil.Date{Year: 2025, Month: 11, Day: 12}
 
 	// Reject invalid date.
 	if _, err := testDB.UpdateableDownloadDates(ctx, civil.Date{}); !errors.Is(err, derrors.InvalidArgument) {
@@ -116,39 +119,51 @@ func TestUpdateableDownloadDates(t *testing.T) {
 		t.Fatal(err)
 	}
 	// d3: missing (gap between entries) -> should be returned.
-	// d4: failed recently (< 48h ago) -> should not be returned.
+	// d4: failed recently (< 18h ago) -> should not be returned.
 	if err := testDB.UpsertModuleDownloadState(ctx, d4, 500, "recent failure"); err != nil {
 		t.Fatal(err)
 	}
-	// d5: failed (status = 500) > 48h ago -> should be returned.
+	// d5: failed (status = 500) > 18h ago -> should be returned.
 	if err := testDB.UpsertModuleDownloadState(ctx, d5, 500, "old failure"); err != nil {
 		t.Fatal(err)
 	}
-	// d6: missing export (status = 404) > 48h ago -> should be returned.
+	// d6: missing export (status = 404) > 18h ago -> should be returned.
 	if err := testDB.UpsertModuleDownloadState(ctx, d6, 404, "not found"); err != nil {
 		t.Fatal(err)
-	}
-	const backdate = `
-		UPDATE module_download_states
-		SET updated_at = CURRENT_TIMESTAMP - INTERVAL '49 hours'
-		WHERE date = $1
-	`
-	for _, d := range []civil.Date{d5, d6} {
-		if _, err := testDB.db.Exec(ctx, backdate, d); err != nil {
-			t.Fatal(err)
-		}
 	}
 	// d7: succeeded (status = 200) -> should not be returned.
 	if err := testDB.UpsertModuleDownloadState(ctx, d7, 200, ""); err != nil {
 		t.Fatal(err)
 	}
-	// d8: missing (after latest entry) -> should be returned.
+	// d8: missing (gap) -> should be returned.
+	// d9: permanently failed (status = 590) > 18h ago -> should not be returned.
+	if err := testDB.UpsertModuleDownloadState(ctx, d9, derrors.ToStatus(derrors.PermanentFailure), "permanent failure"); err != nil {
+		t.Fatal(err)
+	}
+	// d10: failed 17h ago (< 18h ago) -> should not be returned.
+	if err := testDB.UpsertModuleDownloadState(ctx, d10, 500, "17h old failure"); err != nil {
+		t.Fatal(err)
+	}
+	// d11: missing (after latest entry) -> should be returned.
+	const backdate = `
+		UPDATE module_download_states
+		SET updated_at = CURRENT_TIMESTAMP - make_interval(hours => $2)
+		WHERE date = $1
+	`
+	for _, d := range []civil.Date{d5, d6, d9} {
+		if _, err := testDB.db.Exec(ctx, backdate, d, 19); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := testDB.db.Exec(ctx, backdate, d10, 17); err != nil {
+		t.Fatal(err)
+	}
 
 	got, err = testDB.UpdateableDownloadDates(ctx, today)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []civil.Date{d8, d6, d5, d3, d1}
+	want := []civil.Date{d11, d8, d6, d5, d3, d1}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("UpdateableDownloadDates mismatch (-want +got):\n%s", diff)
 	}

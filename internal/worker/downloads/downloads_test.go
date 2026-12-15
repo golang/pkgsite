@@ -8,8 +8,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -18,8 +20,10 @@ import (
 
 	"cloud.google.com/go/civil"
 	"github.com/google/go-cmp/cmp"
+	"golang.org/x/pkgsite/internal/derrors"
 	"golang.org/x/pkgsite/internal/postgres"
 	"golang.org/x/pkgsite/internal/worker/downloads/fakestorage"
+	"google.golang.org/api/googleapi"
 )
 
 var testDB *postgres.DB
@@ -335,10 +339,11 @@ func TestUpdateDownloadInfoForDate(t *testing.T) {
 	ctx := t.Context()
 	defer postgres.ResetTestDB(testDB, t)
 	fsys := os.DirFS("testdata")
+	today := civil.Date{Year: 2026, Month: 10, Day: 28}
 
 	// Successful run for 2026-10-20.
 	dOk := civil.Date{Year: 2026, Month: 10, Day: 20}
-	if err := updateDownloadInfoForDate(ctx, testDB, fsys, dOk); err != nil {
+	if err := updateDownloadInfoForDate(ctx, testDB, fsys, dOk, today); err != nil {
 		t.Fatal(err)
 	}
 
@@ -359,7 +364,7 @@ func TestUpdateDownloadInfoForDate(t *testing.T) {
 
 	// Failing run for 2026-10-22 (missing shard -> 500).
 	dFail := civil.Date{Year: 2026, Month: 10, Day: 22}
-	if err := updateDownloadInfoForDate(ctx, testDB, fsys, dFail); err == nil {
+	if err := updateDownloadInfoForDate(ctx, testDB, fsys, dFail, today); err == nil {
 		t.Fatal("got nil, want error for missing shard")
 	}
 	status, errMsg = readDBState(t, dFail)
@@ -369,7 +374,7 @@ func TestUpdateDownloadInfoForDate(t *testing.T) {
 
 	// Missing date directory (fs.ErrNotExist -> 404).
 	dMissing := civil.Date{Year: 2026, Month: 10, Day: 25}
-	if err := updateDownloadInfoForDate(ctx, testDB, fsys, dMissing); !errors.Is(err, fs.ErrNotExist) {
+	if err := updateDownloadInfoForDate(ctx, testDB, fsys, dMissing, today); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("missing date: got %v, want fs.ErrNotExist", err)
 	}
 	status, errMsg = readDBState(t, dMissing)
@@ -382,7 +387,7 @@ func TestUpdateDownloadInfoForDate(t *testing.T) {
 	emptyFS := fstest.MapFS{
 		"date=2026-10-26/counts-00000-of-00001.csv": {Data: []byte(validHeader)},
 	}
-	if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, dEmpty); err == nil {
+	if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, dEmpty, today); err == nil {
 		t.Fatal("got nil, want error for header-only shard")
 	}
 	status, errMsg = readDBState(t, dEmpty)
@@ -394,7 +399,7 @@ func TestUpdateDownloadInfoForDate(t *testing.T) {
 	dCancel := civil.Date{Year: 2026, Month: 10, Day: 27}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := updateDownloadInfoForDate(cctx, testDB, fsys, dCancel); !errors.Is(err, context.Canceled) {
+	if err := updateDownloadInfoForDate(cctx, testDB, fsys, dCancel, today); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled: got %v, want context.Canceled", err)
 	}
 	var count int
@@ -403,6 +408,145 @@ func TestUpdateDownloadInfoForDate(t *testing.T) {
 	}
 	if count != 0 {
 		t.Errorf("canceled date %s wrote %d state rows, want 0", dCancel, count)
+	}
+}
+
+func TestErrorStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{
+			name: "fs.ErrNotExist",
+			err:  &fs.PathError{Op: "open", Path: "x", Err: fs.ErrNotExist},
+			want: http.StatusNotFound,
+		},
+		{
+			name: "googleapi 403",
+			err:  &fs.PathError{Op: "open", Path: "x", Err: &googleapi.Error{Code: http.StatusForbidden}},
+			want: http.StatusForbidden,
+		},
+		{
+			name: "googleapi 503",
+			err:  fmt.Errorf("wrapped: %w", &googleapi.Error{Code: http.StatusServiceUnavailable}),
+			want: http.StatusServiceUnavailable,
+		},
+		{
+			name: "googleapi 200 ignored",
+			err:  &googleapi.Error{Code: http.StatusOK},
+			want: http.StatusInternalServerError,
+		},
+		{
+			name: "derrors.InvalidArgument",
+			err:  fmt.Errorf("bad: %w", derrors.InvalidArgument),
+			want: http.StatusBadRequest,
+		},
+		{
+			name: "generic error",
+			err:  errors.New("boom"),
+			want: http.StatusInternalServerError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := errorStatus(tc.err); got != tc.want {
+				t.Errorf("errorStatus(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpdateHTTPError(t *testing.T) {
+	ctx := t.Context()
+	defer postgres.ResetTestDB(testDB, t)
+
+	today := civil.DateOf(time.Now().In(pst))
+	yesterday := today.AddDays(-1)
+	twoDaysAgo := today.AddDays(-2)
+	seedSucceededRange(t, postgres.MinDownloadDate, twoDaysAgo)
+
+	memFS := fstest.MapFS{
+		"sub/dir/date=" + yesterday.String() + "/counts-00000-of-00001.csv": &fstest.MapFile{
+			Data: []byte(validHeader + "example.com/a,,10,123,2,45\n"),
+		},
+	}
+	baseHandler := fakestorage.NewHandler("my-bucket", memFS)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/my-bucket/") {
+			http.Error(w, "Access denied", http.StatusForbidden)
+			return
+		}
+		baseHandler.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Setenv("STORAGE_EMULATOR_HOST", srv.URL)
+
+	if err := Update(ctx, testDB, "gs://my-bucket/sub/dir"); err == nil {
+		t.Fatal("got nil, want 403 error")
+	}
+
+	status, errMsg := readDBState(t, yesterday)
+	if status != http.StatusForbidden {
+		t.Errorf("state(%s) status = %d, want %d", yesterday, status, http.StatusForbidden)
+	}
+	if !strings.Contains(errMsg, "403") {
+		t.Errorf("state(%s) error = %q, want substring \"403\"", yesterday, errMsg)
+	}
+}
+
+func TestUpdateDownloadInfoPermanentFailure(t *testing.T) {
+	ctx := t.Context()
+	defer postgres.ResetTestDB(testDB, t)
+
+	permStatus := derrors.ToStatus(derrors.PermanentFailure)
+	d := civil.Date{Year: 2026, Month: 10, Day: 1}
+	emptyFS := fstest.MapFS{}
+
+	// 29 days after date: still retriable, records 404.
+	if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, d, d.AddDays(maxRetryDays-1)); err == nil {
+		t.Fatal("got nil, want error")
+	}
+	status, errMsg := readDBState(t, d)
+	if status != http.StatusNotFound || !strings.Contains(errMsg, "file does not exist") {
+		t.Errorf("day+29: state = (%d, %q), want (%d, containing \"file does not exist\")", status, errMsg, http.StatusNotFound)
+	}
+
+	// 30 days after date: marks as permanently failed (590) while keeping the last error text.
+	if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, d, d.AddDays(maxRetryDays)); err == nil {
+		t.Fatal("got nil, want error")
+	}
+	status, errMsg = readDBState(t, d)
+	if status != permStatus || !strings.Contains(errMsg, "file does not exist") {
+		t.Errorf("day+30: state = (%d, %q), want (%d, containing \"file does not exist\")", status, errMsg, permStatus)
+	}
+
+	// Backdate updated_at past failureRetryAge and seed all other dates as succeeded;
+	// updateDownloadInfo should skip the permanently failed date.
+	seedSucceededRange(t, postgres.MinDownloadDate, d.AddDays(-1))
+	seedSucceededRange(t, d.AddDays(1), d.AddDays(maxRetryDays-1))
+	if _, err := testDB.Underlying().Exec(ctx,
+		`UPDATE module_download_states SET updated_at = CURRENT_TIMESTAMP - INTERVAL '19 hours' WHERE date = $1`, d); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateDownloadInfo(ctx, testDB, emptyFS, d.AddDays(maxRetryDays)); err != nil {
+		t.Fatalf("updateDownloadInfo unexpectedly retried permanently failed date: %v", err)
+	}
+	var tries int
+	if err := testDB.Underlying().QueryRow(ctx, `SELECT tries FROM module_download_states WHERE date = $1`, d).Scan(&tries); err != nil {
+		t.Fatal(err)
+	}
+	if tries != 2 {
+		t.Errorf("tries = %d, want 2 (should not have retried)", tries)
+	}
+
+	// A date >= 30 days old that succeeds still records 200 OK.
+	dOldOk := civil.Date{Year: 2026, Month: 10, Day: 20}
+	if err := updateDownloadInfoForDate(ctx, testDB, os.DirFS("testdata"), dOldOk, dOldOk.AddDays(maxRetryDays+5)); err != nil {
+		t.Fatal(err)
+	}
+	status, errMsg = readDBState(t, dOldOk)
+	if status != http.StatusOK || errMsg != "" {
+		t.Errorf("old success state = (%d, %q), want (%d, \"\")", status, errMsg, http.StatusOK)
 	}
 }
 
