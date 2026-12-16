@@ -70,9 +70,13 @@ func Update(ctx context.Context, db *postgres.DB, gcsURL string) (err error) {
 // maxDatesPerRun caps the number of dates processed in a single updateDownloadInfo call.
 const maxDatesPerRun = 10
 
-// maxRetryDays is the number of days after a data date at which failures are
-// recorded as permanent and no longer retried.
+// maxRetryDays is the minimum number of days after a data date before failures
+// may be recorded as permanent and no longer retried.
 const maxRetryDays = 30
+
+// minRetries is the minimum number of retries after the initial attempt before
+// a failing date at least maxRetryDays old is marked as permanently failed.
+const minRetries = 3
 
 // updateDownloadInfo processes up to maxDatesPerRun updateable download dates,
 // starting with the most recent.
@@ -123,7 +127,8 @@ func updateDownloadInfo(ctx context.Context, db *postgres.DB, fsys fs.FS, today 
 
 // updateDownloadInfoForDate reads download counts for date from fsys, writes them
 // to the module_downloads table, and updates the module_download_states table.
-// Failures occurring at least maxRetryDays after date are recorded as permanent.
+// Failures occurring at least maxRetryDays after date are recorded as permanent
+// once the date has been retried at least minRetries times.
 func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS, date, today civil.Date) (err error) {
 	defer derrors.Wrap(&err, "updateDownloadInfoForDate(ctx, db, fsys, %s, %s)", date, today)
 
@@ -160,7 +165,13 @@ func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS,
 	if runErr != nil {
 		errMsg = runErr.Error()
 		if today.DaysSince(date) >= maxRetryDays {
-			status = derrors.ToStatus(derrors.PermanentFailure)
+			priorTries, err := db.ModuleDownloadTries(ctx, date)
+			if err != nil {
+				return errors.Join(runErr, err)
+			}
+			if priorTries >= minRetries {
+				status = derrors.ToStatus(derrors.PermanentFailure)
+			}
 		}
 	}
 	stateErr := db.UpsertModuleDownloadState(ctx, date, status, errMsg)

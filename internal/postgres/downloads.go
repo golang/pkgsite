@@ -66,6 +66,27 @@ func (db *DB) UpsertModuleDownloadState(ctx context.Context, date civil.Date, st
 	return err
 }
 
+// ModuleDownloadTries returns the recorded tries count for date in
+// module_download_states, or 0 if no row exists for date.
+// It returns a derrors.InvalidArgument error if date is invalid.
+func (db *DB) ModuleDownloadTries(ctx context.Context, date civil.Date) (_ int, err error) {
+	defer derrors.WrapStack(&err, "ModuleDownloadTries(ctx, %s)", date)
+
+	if !date.IsValid() {
+		return 0, fmt.Errorf("invalid date %s: %w", date, derrors.InvalidArgument)
+	}
+
+	var tries int
+	err = db.db.QueryRow(ctx, `SELECT tries FROM module_download_states WHERE date = $1`, date.In(time.UTC)).Scan(&tries)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return tries, nil
+}
+
 // UpdateableDownloadDates returns the slice of dates eligible for download ingestion,
 // ordered from most recent to oldest: all dates from MinDownloadDate through yesterday
 // (today - 1 day) that are either missing from module_download_states or failed

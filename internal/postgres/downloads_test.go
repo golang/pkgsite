@@ -73,6 +73,45 @@ func TestUpsertModuleDownloadState(t *testing.T) {
 	}
 }
 
+func TestModuleDownloadTries(t *testing.T) {
+	t.Parallel()
+	testDB, release := acquire(t)
+	defer release()
+	ctx := t.Context()
+
+	date := civil.Date{Year: 2026, Month: 10, Day: 20}
+
+	// Missing date returns 0.
+	got, err := testDB.ModuleDownloadTries(ctx, date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 0 {
+		t.Errorf("missing date: got %d, want 0", got)
+	}
+
+	for i := range 3 {
+		want := i + 1
+		if err := testDB.UpsertModuleDownloadState(ctx, date, 500, "err"); err != nil {
+			t.Fatal(err)
+		}
+		got, err := testDB.ModuleDownloadTries(ctx, date)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("after %d upserts: got %d, want %d", want, got, want)
+		}
+	}
+
+	// Reject invalid dates.
+	for _, bad := range []civil.Date{{}, {Year: 2026, Month: 2, Day: 30}} {
+		if _, err := testDB.ModuleDownloadTries(ctx, bad); !errors.Is(err, derrors.InvalidArgument) {
+			t.Errorf("ModuleDownloadTries(%v): got %v, want InvalidArgument", bad, err)
+		}
+	}
+}
+
 func TestUpdateableDownloadDates(t *testing.T) {
 	t.Parallel()
 	testDB, release := acquire(t)

@@ -506,22 +506,28 @@ func TestUpdateDownloadInfoPermanentFailure(t *testing.T) {
 	d := civil.Date{Year: 2026, Month: 10, Day: 1}
 	emptyFS := fstest.MapFS{}
 
-	// 29 days after date: still retriable, records 404.
-	if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, d, d.AddDays(maxRetryDays-1)); err == nil {
-		t.Fatal("got nil, want error")
-	}
-	status, errMsg := readDBState(t, d)
-	if status != http.StatusNotFound || !strings.Contains(errMsg, "file does not exist") {
-		t.Errorf("day+29: state = (%d, %q), want (%d, containing \"file does not exist\")", status, errMsg, http.StatusNotFound)
+	// Even when already >= maxRetryDays old (e.g. during backfill), the initial
+	// attempt and first minRetries-1 retries must stay retriable (404), not 590.
+	for attempt := range minRetries {
+		if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, d, d.AddDays(maxRetryDays)); err == nil {
+			t.Fatalf("attempt %d: got nil, want error", attempt+1)
+		}
+		status, errMsg := readDBState(t, d)
+		if status != http.StatusNotFound || !strings.Contains(errMsg, "file does not exist") {
+			t.Errorf("attempt %d (day+30): state = (%d, %q), want (%d, containing \"file does not exist\")",
+				attempt+1, status, errMsg, http.StatusNotFound)
+		}
 	}
 
-	// 30 days after date: marks as permanently failed (590) while keeping the last error text.
+	// On the minRetries-th retry (try minRetries+1), mark as permanently failed (590)
+	// while keeping the last error text.
 	if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, d, d.AddDays(maxRetryDays)); err == nil {
 		t.Fatal("got nil, want error")
 	}
-	status, errMsg = readDBState(t, d)
+	status, errMsg := readDBState(t, d)
 	if status != permStatus || !strings.Contains(errMsg, "file does not exist") {
-		t.Errorf("day+30: state = (%d, %q), want (%d, containing \"file does not exist\")", status, errMsg, permStatus)
+		t.Errorf("final retry (day+30): state = (%d, %q), want (%d, containing \"file does not exist\")",
+			status, errMsg, permStatus)
 	}
 
 	// Backdate updated_at past failureRetryAge and seed all other dates as succeeded;
@@ -539,8 +545,30 @@ func TestUpdateDownloadInfoPermanentFailure(t *testing.T) {
 	if err := testDB.Underlying().QueryRow(ctx, `SELECT tries FROM module_download_states WHERE date = $1`, d).Scan(&tries); err != nil {
 		t.Fatal(err)
 	}
-	if tries != 2 {
-		t.Errorf("tries = %d, want 2 (should not have retried)", tries)
+	if tries != minRetries+1 {
+		t.Errorf("tries = %d, want %d (should not have retried)", tries, minRetries+1)
+	}
+
+	// A date < maxRetryDays old stays retriable even after minRetries+1 failures,
+	// then becomes permanently failed once it reaches maxRetryDays.
+	dYoung := civil.Date{Year: 2026, Month: 11, Day: 5}
+	for attempt := range minRetries + 1 {
+		if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, dYoung, dYoung.AddDays(maxRetryDays-1)); err == nil {
+			t.Fatalf("dYoung attempt %d: got nil, want error", attempt+1)
+		}
+		status, errMsg = readDBState(t, dYoung)
+		if status != http.StatusNotFound || !strings.Contains(errMsg, "file does not exist") {
+			t.Errorf("dYoung attempt %d (day+29): state = (%d, %q), want (%d, containing \"file does not exist\")",
+				attempt+1, status, errMsg, http.StatusNotFound)
+		}
+	}
+	if err := updateDownloadInfoForDate(ctx, testDB, emptyFS, dYoung, dYoung.AddDays(maxRetryDays)); err == nil {
+		t.Fatal("dYoung day+30: got nil, want error")
+	}
+	status, errMsg = readDBState(t, dYoung)
+	if status != permStatus || !strings.Contains(errMsg, "file does not exist") {
+		t.Errorf("dYoung day+30: state = (%d, %q), want (%d, containing \"file does not exist\")",
+			status, errMsg, permStatus)
 	}
 
 	// A date >= 30 days old that succeeds still records 200 OK.
