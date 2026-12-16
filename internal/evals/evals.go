@@ -32,14 +32,18 @@ import (
 
 // Type describes an evaluation signal.
 type Type struct {
-	Label       string // displayed on the page
-	Description string // displayed from "?" icon
-	MaxScore    int    // number of bars
+	Name           string // a stable name, independent of display
+	APIDescription string // description for the API, independent of display
+	Label          string // displayed on the page
+	Description    string // displayed from "?" icon
+	MaxScore       int    // number of bars
 }
 
 var (
 	License = &Type{
-		Label: "License for this package or module",
+		Name:           "license",
+		APIDescription: "whether the package has a license, and if so one that allows redistribution",
+		Label:          "License for this package or module",
 		Description: `The module license.
 0: no license
 1: non-redistributable license
@@ -48,7 +52,9 @@ var (
 	}
 
 	ModuleVersion = &Type{
-		Label: "Module version",
+		Name:           "versionStability",
+		APIDescription: "whether the version is untagged, unstable (v0 or prerelease), or stable (v1 or higher)",
+		Label:          "Module version",
 		Description: `Version of this module.
 0: untagged
 1: tagged, unstable (v0)
@@ -57,11 +63,13 @@ var (
 	}
 
 	DocCoverage = &Type{
-		Label: "Documentation coverage",
+		Name:           "documentationCoverage",
+		APIDescription: "percentage of the package and its exported symbols that are documented",
+		Label:          "Documentation coverage",
 		Description: `Score for documentation on package and exported symbols.
 The score is 10% whether the package has a comment, 90% the fraction of exported
 symbols that are commented. The format of the comments doesn't matter.
-0: no comments
+0: no comments, or unavailable
 1: 1% - 20%
 2: 21% - 40%
 3: 41% - 60%
@@ -71,9 +79,11 @@ symbols that are commented. The format of the comments doesn't matter.
 	}
 
 	ImporterRank = &Type{
-		Label: "Importer rank",
+		Name:           "importerRank",
+		APIDescription: "rank of this package by number of importing modules",
+		Label:          "Importer rank",
 		Description: `Rank of this package by number of importing modules.
-0: no importing modules, or unknown imported-by module count
+0: no importing modules, unknown imported-by module count, or unavailable
 1: rank > 100,000
 2: top 100,000
 3: top 10,000
@@ -83,8 +93,10 @@ symbols that are commented. The format of the comments doesn't matter.
 	}
 
 	BreakingReleases = &Type{
-		Label: "Breaking releases",
-		Description: `The fraction of the most recent releases of this package with at least one breaking change.
+		Name:           "breakingReleases",
+		APIDescription: "how many of the last several releases had a breaking change",
+		Label:          "Breaking releases",
+		Description: `The number of recent releases of this package with a breaking change.
 Considers up to the most recent 11 non-retracted stable releases (v1+) of the module, regardless of the version shown, so at most 10 releases are compared with their predecessor.
 Ignores call-compatible changes, documented exemptions, major-version jumps (e.g. +incompatible), and versions without documentation.
 0: too few versions, exempt, not applicable, or unavailable
@@ -97,9 +109,11 @@ Ignores call-compatible changes, documented exemptions, major-version jumps (e.g
 	}
 
 	DownloadRank = &Type{
-		Label: "Download rank",
+		Name:           "downloadRank",
+		APIDescription: "rank of this module by number of downloads in the last 30 days",
+		Label:          "Download rank",
 		Description: `Rank of this module by downloads in the last 30 days.
-0: unknown download rank, or standard library
+0: unknown download rank, standard library, or unavailable
 1: rank > 100,000
 2: top 100,000
 3: top 10,000
@@ -116,7 +130,8 @@ type Eval struct {
 	Score int    // number of colored bars
 }
 
-// Fetch computes all the evaluations for the unit described by um.
+// Fetch loads the unit for um with licenses and documentation source and
+// computes all evaluations for it using the default build context.
 // It also returns the download statistics of the unit's module, or nil
 // if there are none.
 func Fetch(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) ([]Eval, *internal.ModuleDownloads, error) {
@@ -124,6 +139,19 @@ func Fetch(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) (
 	if err != nil {
 		return nil, nil, err
 	}
+	return Compute(ctx, ds, u, internal.BuildContext{}, nil)
+}
+
+// Compute computes all quality evaluations for u, which must have been fetched
+// with internal.WithLicenses and internal.WithDocsSource for build context bc.
+// If counts is non-nil, it is used instead of querying ds.GetImportedByCounts.
+// Compute also returns the download statistics of u's module, or nil if
+// there are none.
+//
+// A failure to compute one evaluation does not affect the others: that
+// evaluation has a score of zero and the value "unavailable".
+func Compute(ctx context.Context, ds internal.DataSource, u *internal.Unit, bc internal.BuildContext, counts *internal.ImportedByCounts) ([]Eval, *internal.ModuleDownloads, error) {
+	um := &u.UnitMeta
 
 	licEval := Eval{Type: License}
 	switch {
@@ -155,29 +183,37 @@ func Fetch(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) (
 		modEval.Value = "tagged, stable"
 	}
 
-	var docPkg *godoc.Package
+	var (
+		docPkg  *godoc.Package
+		docEval Eval
+	)
 	if len(u.Documentation) > 0 && len(u.Documentation[0].Source) > 0 {
-		var err error
 		docPkg, err = godoc.DecodePackage(u.Documentation[0].Source)
-		if err != nil {
-			return nil, nil, fmt.Errorf("decoding package: %w", err)
-		}
 	}
-	docEval := evalDocCoverage(summarizeDocumentation(docPkg))
-
-	numModules, rank, err := computeImporterRank(ctx, ds, um)
 	if err != nil {
-		return nil, nil, err
+		log.Errorf(ctx, "evals: %s@%s: decoding package: %v", um.Path, um.Version, err)
+		docPkg = nil
+		docEval = unavailable(DocCoverage)
+	} else {
+		docEval = evalDocCoverage(summarizeDocumentation(docPkg))
 	}
-	impEval := evalImporterRank(numModules, rank)
+
+	var impEval Eval
+	numModules, rank, err := computeImporterRank(ctx, ds, um, counts)
+	if err != nil {
+		log.Errorf(ctx, "computeImporterRank(%s@%s): %v", um.Path, um.Version, err)
+		impEval = unavailable(ImporterRank)
+	} else {
+		impEval = evalImporterRank(numModules, rank)
+	}
 
 	var brkEval Eval
-	brk, err := computeBreakingReleases(ctx, ds, um, docPkg)
+	brk, err := computeBreakingReleases(ctx, ds, um, bc, docPkg)
 	if err != nil {
 		// A failure to load or analyze one of the previous versions should not
 		// take down the other evals.
 		log.Errorf(ctx, "computeBreakingReleases(%s@%s): %v", um.Path, um.Version, err)
-		brkEval = Eval{Type: BreakingReleases, Value: "unavailable"}
+		brkEval = unavailable(BreakingReleases)
 	} else {
 		brkEval = evalBreakingReleases(brk)
 	}
@@ -192,10 +228,14 @@ func Fetch(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) (
 		if db, ok := ds.(internal.PostgresDB); ok {
 			md, err = db.GetModuleDownloads(ctx, um.ModulePath)
 			if err != nil && !errors.Is(err, derrors.NotFound) {
-				return nil, nil, err
+				log.Errorf(ctx, "GetModuleDownloads(%s): %v", um.ModulePath, err)
+				md = nil
+				dlEval = unavailable(DownloadRank)
 			}
 		}
-		dlEval = evalDownloadRank(md)
+		if dlEval.Type == nil {
+			dlEval = evalDownloadRank(md)
+		}
 	}
 
 	return []Eval{licEval, modEval, docEval, impEval, brkEval, dlEval}, md, nil
@@ -213,17 +253,28 @@ func evalDownloadRank(md *internal.ModuleDownloads) Eval {
 	return e
 }
 
+// unavailable returns the evaluation for a signal that could not be computed.
+func unavailable(t *Type) Eval {
+	return Eval{Type: t, Value: "unavailable"}
+}
+
 // computeImporterRank returns the number of modules that import the package
 // described by um, and its 1-based rank among all packages by that number.
 // numModules is -1 if the count is unknown, including when um is not a package.
 // rank is 0 if it is unknown or wasn't computed.
-func computeImporterRank(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta) (numModules, rank int, err error) {
+// If prefetched is non-nil, it is used instead of querying ds.GetImportedByCounts.
+func computeImporterRank(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta, prefetched *internal.ImportedByCounts) (numModules, rank int, err error) {
 	if !um.IsPackage() {
 		return -1, 0, nil
 	}
-	counts, err := ds.GetImportedByCounts(ctx, um.Path, um.ModulePath)
-	if err != nil {
-		return 0, 0, err
+	var counts internal.ImportedByCounts
+	if prefetched != nil {
+		counts = *prefetched
+	} else {
+		counts, err = ds.GetImportedByCounts(ctx, um.Path, um.ModulePath)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 	if counts.ModulesUpdatedAt.IsZero() {
 		return -1, 0, nil
@@ -306,7 +357,7 @@ type breakingReleases struct {
 // itself is exempt.
 //
 // If currentDocPkg is non-nil, it is reused for um.Version to avoid reloading it.
-func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta, currentDocPkg *godoc.Package) (breakingReleases, error) {
+func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *internal.UnitMeta, bc internal.BuildContext, currentDocPkg *godoc.Package) (breakingReleases, error) {
 	if !um.IsPackage() || um.IsCommand() || breakings.IsInternal(um.Path) {
 		return breakingReleases{releases: -1}, nil
 	}
@@ -318,7 +369,7 @@ func computeBreakingReleases(ctx context.Context, ds internal.DataSource, um *in
 		} else {
 			vum := *um
 			vum.Version = ver
-			vu, err := ds.GetUnit(ctx, &vum, internal.WithDocsSource, internal.BuildContext{})
+			vu, err := ds.GetUnit(ctx, &vum, internal.WithDocsSource, bc)
 			if err != nil {
 				if errors.Is(err, derrors.NotFound) {
 					return nil, nil
@@ -848,7 +899,7 @@ func fieldListTypes(fl *ast.FieldList) []string {
 			n = 1
 		}
 		tstr := nodeString(field.Type)
-		for i := 0; i < n; i++ {
+		for range n {
 			types = append(types, tstr)
 		}
 	}

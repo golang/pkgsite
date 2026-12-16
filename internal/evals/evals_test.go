@@ -28,7 +28,7 @@ import (
 )
 
 func TestFetch(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 
 	mit := &licenses.Metadata{Types: []string{"MIT"}, FilePath: "LICENSE"}
 	mitLicense := &licenses.License{
@@ -484,6 +484,211 @@ func TestEvalDownloadRank(t *testing.T) {
 	}
 }
 
+func TestComputeReusesPrefetchedCountsAndBuildContext(t *testing.T) {
+	ctx := t.Context()
+	fds := fakedatasource.New()
+
+	encodeDoc := func(src string) []byte {
+		t.Helper()
+		b, err := parseTestPackage(t, map[string]string{"p.go": src}).Encode(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	// Insert v1.0.0 and v1.1.0 with distinct linux/amd64 and windows/amd64 docs:
+	// linux/amd64 is compatible, windows/amd64 removes WinOnly (breaking).
+	for _, ver := range []struct {
+		v      string
+		linSrc string
+		winSrc string
+	}{
+		{"v1.0.0", "package p\nfunc Keep() {}\n", "package p\nfunc WinOnly() {}\n"},
+		{"v1.1.0", "package p\nfunc Keep() {}\n", "package p\n"},
+	} {
+		mod := sample.Module("m.com", ver.v, "p")
+		for _, u := range mod.Units {
+			if u.Path == "m.com/p" {
+				u.Documentation = []*internal.Documentation{
+					{GOOS: "linux", GOARCH: "amd64", Source: encodeDoc(ver.linSrc)},
+					{GOOS: "windows", GOARCH: "amd64", Source: encodeDoc(ver.winSrc)},
+				}
+			}
+		}
+		fds.MustInsertModule(t, mod)
+	}
+
+	// Add an importer so GetImporterRank returns rank 1.
+	imp := sample.Module("imp.com", "v1.0.0", "q")
+	imp.Packages()[0].Imports = []string{"m.com/p"}
+	fds.MustInsertModule(t, imp)
+
+	um, err := fds.GetUnitMeta(ctx, "m.com/p", "m.com", "v1.1.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bc := internal.BuildContext{GOOS: "windows", GOARCH: "amd64"}
+	u, err := fds.GetUnit(ctx, um, internal.WithLicenses|internal.WithDocsSource, bc)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass a DataSource whose GetImportedByCounts fails, to verify prefetched
+	// counts are reused without calling GetImportedByCounts again.
+	ds := failingCountsDataSource{fds}
+	prefetched := &internal.ImportedByCounts{
+		Modules:          1,
+		ModulesUpdatedAt: time.Now(),
+	}
+	got, _, err := Compute(ctx, ds, u, bc, prefetched)
+	if err != nil {
+		t.Fatalf("Compute() error = %v", err)
+	}
+	want := []Eval{
+		{Type: License, Score: 2, Value: "redistributable license"},
+		{Type: ModuleVersion, Score: 2, Value: "tagged, stable"},
+		{Type: DocCoverage, Score: 0, Value: "no comments"},
+		{Type: ImporterRank, Score: 5, Value: "1"},
+		{Type: BreakingReleases, Score: 1, Value: "1 of 1"},
+		{Type: DownloadRank, Score: 0, Value: "unknown"},
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("Compute() mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// failingCountsDataSource is a DataSource whose GetImportedByCounts always fails.
+type failingCountsDataSource struct {
+	internal.DataSource
+}
+
+func (failingCountsDataSource) GetImportedByCounts(context.Context, string, string) (internal.ImportedByCounts, error) {
+	return internal.ImportedByCounts{}, errors.New("GetImportedByCounts failed")
+}
+
+func TestComputeUnavailable(t *testing.T) {
+	ctx := t.Context()
+	fds := fakedatasource.New()
+	mod := sample.Module("m.com", "v1.0.0", "p")
+	fds.MustInsertModule(t, mod)
+	imp := sample.Module("imp.com", "v1.0.0", "q")
+	imp.Packages()[0].Imports = []string{"m.com/p"}
+	fds.MustInsertModule(t, imp)
+
+	um, err := fds.GetUnitMeta(ctx, "m.com/p", "m.com", "v1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	getUnit := func(t *testing.T) *internal.Unit {
+		t.Helper()
+		u, err := fds.GetUnit(ctx, um, internal.WithLicenses|internal.WithDocsSource, internal.BuildContext{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u
+	}
+	// find returns the evaluation of type typ.
+	find := func(t *testing.T, es []Eval, typ *Type) Eval {
+		t.Helper()
+		for _, e := range es {
+			if e.Type == typ {
+				return e
+			}
+		}
+		t.Fatalf("no %s eval", typ.Name)
+		return Eval{}
+	}
+
+	t.Run("importer rank", func(t *testing.T) {
+		got, _, err := Compute(ctx, failingRankDataSource{fds}, getUnit(t), internal.BuildContext{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 6 {
+			t.Fatalf("got %d evals, want 6", len(got))
+		}
+		want := Eval{Type: ImporterRank, Value: "unavailable"}
+		if diff := cmp.Diff(want, find(t, got, ImporterRank)); diff != "" {
+			t.Errorf("mismatch (-want +got):\n%s", diff)
+		}
+		// The other evaluations are unaffected.
+		if e := find(t, got, License); e.Value == "unavailable" {
+			t.Errorf("license eval is unavailable")
+		}
+	})
+
+	t.Run("imported-by counts", func(t *testing.T) {
+		// With no prefetched counts, Compute calls GetImportedByCounts, which fails.
+		got, _, err := Compute(ctx, failingCountsDataSource{fds}, getUnit(t), internal.BuildContext{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := Eval{Type: ImporterRank, Value: "unavailable"}
+		if diff := cmp.Diff(want, find(t, got, ImporterRank)); diff != "" {
+			t.Errorf("mismatch (-want +got):\n%s", diff)
+		}
+		if e := find(t, got, License); e.Value == "unavailable" {
+			t.Errorf("license eval is unavailable")
+		}
+	})
+
+	t.Run("undecodable documentation", func(t *testing.T) {
+		u := getUnit(t)
+		u.Documentation = []*internal.Documentation{{
+			GOOS:   internal.All,
+			GOARCH: internal.All,
+			Source: []byte("not an encoded package"),
+		}}
+		got, _, err := Compute(ctx, fds, u, internal.BuildContext{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := Eval{Type: DocCoverage, Value: "unavailable"}
+		if diff := cmp.Diff(want, find(t, got, DocCoverage)); diff != "" {
+			t.Errorf("mismatch (-want +got):\n%s", diff)
+		}
+		if e := find(t, got, ImporterRank); e.Value == "unavailable" {
+			t.Errorf("importer rank eval is unavailable")
+		}
+	})
+
+	t.Run("downloads", func(t *testing.T) {
+		got, md, err := Compute(ctx, failingDownloadsDataSource{fds}, getUnit(t), internal.BuildContext{}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if md != nil {
+			t.Errorf("got downloads %+v, want nil", md)
+		}
+		want := Eval{Type: DownloadRank, Value: "unavailable"}
+		if diff := cmp.Diff(want, find(t, got, DownloadRank)); diff != "" {
+			t.Errorf("mismatch (-want +got):\n%s", diff)
+		}
+		if e := find(t, got, License); e.Value == "unavailable" {
+			t.Errorf("license eval is unavailable")
+		}
+	})
+}
+
+// failingDownloadsDataSource is a data source whose GetModuleDownloads always fails.
+type failingDownloadsDataSource struct {
+	*fakedatasource.FakeDataSource
+}
+
+func (failingDownloadsDataSource) GetModuleDownloads(context.Context, string) (*internal.ModuleDownloads, error) {
+	return nil, errors.New("GetModuleDownloads failed")
+}
+
+// failingRankDataSource is a DataSource whose GetImporterRank always fails.
+type failingRankDataSource struct {
+	internal.DataSource
+}
+
+func (failingRankDataSource) GetImporterRank(context.Context, string) (int, error) {
+	return 0, errors.New("GetImporterRank failed")
+}
+
 func TestComputeImporterRank(t *testing.T) {
 	ctx := t.Context()
 	fds := fakedatasource.New()
@@ -517,7 +722,7 @@ func TestComputeImporterRank(t *testing.T) {
 		{"unknown count", unknownCountsDataSource{fds}, unitMeta("m.com/a", "a"), -1, 0},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			gotNumModules, gotRank, err := computeImporterRank(ctx, test.ds, test.um)
+			gotNumModules, gotRank, err := computeImporterRank(ctx, test.ds, test.um, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -619,6 +824,7 @@ func TestEvalBreakingReleases(t *testing.T) {
 
 func TestComputeBreakingReleases(t *testing.T) {
 	ctx := t.Context()
+	defaultBC := internal.BuildContext{}
 
 	// newPkgModule returns a module at modPath@ver whose package at suffix has
 	// documentation built from files. It does not insert the module.
@@ -684,7 +890,7 @@ func TestComputeBreakingReleases(t *testing.T) {
 			{"internal leaf", &internal.UnitMeta{Path: "m.com/p/internal", Name: "internal", ModuleInfo: mod.ModuleInfo}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				got, err := computeBreakingReleases(ctx, fds, tc.um, nil)
+				got, err := computeBreakingReleases(ctx, fds, tc.um, defaultBC, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -704,7 +910,7 @@ func TestComputeBreakingReleases(t *testing.T) {
 		mod := insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Stable() {}\n")
 
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -745,7 +951,7 @@ func ExemptSym(string) {}
 var XXX_Proto string
 `)
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -774,7 +980,7 @@ var XXX_Proto string
 		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\nfunc A() {}\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
 		current := parseTestPackage(t, map[string]string{"p.go": "package p\n"})
-		got, err := computeBreakingReleases(ctx, fds, um, current)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, current)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -794,7 +1000,7 @@ var XXX_Proto string
 		insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\nfunc A() {}\n")
 		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -816,7 +1022,7 @@ var XXX_Proto string
 		fds.MustInsertModule(t, garbage)
 		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -833,7 +1039,7 @@ var XXX_Proto string
 		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
 		ds := failingUnitDataSource{DataSource: fds, version: "v1.0.0"}
-		if _, err := computeBreakingReleases(ctx, ds, um, nil); err == nil {
+		if _, err := computeBreakingReleases(ctx, ds, um, defaultBC, nil); err == nil {
 			t.Error("computeBreakingReleases succeeded, want error")
 		}
 		// Fetch degrades the eval instead of failing.
@@ -853,7 +1059,7 @@ var XXX_Proto string
 		insertPkg(t, fds, "m.com", "v1.0.0", "p", "// Package p is experimental.\npackage p\nfunc Gone() {}\n")
 		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "// Package p is experimental.\npackage p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -870,7 +1076,7 @@ var XXX_Proto string
 		// exemption against the latest breakable version (v1.1.0).
 		for _, mod := range []*internal.Module{modLatest, modOld} {
 			um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-			got, err := computeBreakingReleases(ctx, fds, um, nil)
+			got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -888,7 +1094,7 @@ var XXX_Proto string
 		modOld := insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Gone() {}\n")
 		insertPkg(t, fds, "m.com", "v1.1.0", "p", "// Package p is experimental.\npackage p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: modOld.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -902,7 +1108,7 @@ var XXX_Proto string
 		insertPkg(t, fds, "m.com", "v1.0.0", "private/p", "package p\nfunc Gone() {}\n")
 		mod := insertPkg(t, fds, "m.com", "v1.1.0", "private/p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/private/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -924,7 +1130,7 @@ var XXX_Proto string
 			fds,
 			failingUnitDataSource{DataSource: fds, version: "v2.0.0+incompatible"},
 		} {
-			got, err := computeBreakingReleases(ctx, ds, um, nil)
+			got, err := computeBreakingReleases(ctx, ds, um, defaultBC, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -939,7 +1145,7 @@ var XXX_Proto string
 		insertPkg(t, fds, "m.com", "v1.0.0", "internalize", "package internalize\nfunc Gone() {}\n")
 		mod := insertPkg(t, fds, "m.com", "v1.1.0", "internalize", "package internalize\n")
 		um := &internal.UnitMeta{Path: "m.com/internalize", Name: "internalize", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -953,7 +1159,7 @@ var XXX_Proto string
 		modV1 := insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Keep() {}\n")
 		insertPkg(t, fds, "m.com/v2", "v2.0.0", "p", "package p\nfunc OnlyV2() {}\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: modV1.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -967,7 +1173,7 @@ var XXX_Proto string
 		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc A() {}\n")
 		mod := insertPkg(t, fds, "m.com", "v2.0.0+incompatible", "p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -986,7 +1192,7 @@ var XXX_Proto string
 		insertPkgNoGoMod(t, fds, "m.com", "v2.1.0+incompatible", "p", "package p\nfunc V2B() {}\n")
 		mod := insertPkgNoGoMod(t, fds, "m.com", "v3.0.0+incompatible", "p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1007,7 +1213,7 @@ var XXX_Proto string
 		insertPkg(t, fds, "m.com", "v1.0.0", "p", "package p\nfunc Keep() {}\n")
 		mod := insertPkg(t, fds, "m.com", "v1.1.0", "p", "package p\nfunc Keep() {}\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1025,7 +1231,7 @@ var XXX_Proto string
 		insertRetractedPkg(t, fds, "m.com", "v2.0.0+incompatible", "p", "package p\nfunc B() {}\n")
 		insertRetractedPkg(t, fds, "m.com", "v2.1.0+incompatible", "p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: modV0.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1040,7 +1246,7 @@ var XXX_Proto string
 		insertRetractedPkg(t, fds, "m.com", "v1.1.0", "p", "package p\n")
 		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\nfunc Keep() {}\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1061,7 +1267,7 @@ var XXX_Proto string
 			latest = insertPkg(t, fds, "m.com", ver, "p", src)
 		}
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: latest.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1083,7 +1289,7 @@ var XXX_Proto string
 		fds.MustInsertModule(t, noDoc)
 		mod := insertPkg(t, fds, "m.com", "v1.2.0", "p", "package p\n")
 		um := &internal.UnitMeta{Path: "m.com/p", Name: "p", ModuleInfo: mod.ModuleInfo}
-		got, err := computeBreakingReleases(ctx, fds, um, nil)
+		got, err := computeBreakingReleases(ctx, fds, um, defaultBC, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1212,7 +1418,7 @@ func TestAgeString(t *testing.T) {
 func TestSummarizeDocumentation(t *testing.T) {
 	testCases := []struct {
 		name string
-		// The files of the package. If nil, read the txtar from from testdata whose name
+		// The files of the package. If nil, read the txtar from testdata whose name
 		// is the test case name, replacing spaces with underscores.
 		files map[string]string
 		want  docSummary
@@ -1355,7 +1561,7 @@ func TestCollectSymbols(t *testing.T) {
 				}
 			})
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("collectSymbols() mismatch (-want +got):\n%s", diff)
+				t.Errorf("CollectSymbols() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
@@ -1404,7 +1610,7 @@ func Foo() {}
 			})
 
 			if diff := cmp.Diff(tc.want, got); diff != "" {
-				t.Errorf("collectSymbols() mismatch (-want +got):\n%s", diff)
+				t.Errorf("CollectSymbols() mismatch (-want +got):\n%s", diff)
 			}
 		})
 	}
