@@ -832,33 +832,33 @@ func (db *DB) ReconcileSearch(ctx context.Context, modulePath, version string, s
 	})
 }
 
-// lock obtains an exclusive, transaction-scoped advisory lock on modulePath.
-func lock(ctx context.Context, tx *database.DB, modulePath string) (err error) {
-	defer derrors.WrapStack(&err, "lock(%s)", modulePath)
+// lock obtains an exclusive, transaction-scoped advisory lock on name.
+func lock(ctx context.Context, tx *database.DB, name string) (err error) {
+	defer derrors.WrapStack(&err, "lock(%s)", name)
 	if !tx.InTransaction() {
 		return errors.New("not in a transaction")
 	}
-	// Postgres advisory locks use a 64-bit integer key. Convert modulePath to a
+	// Postgres advisory locks use a 64-bit integer key. Convert name to a
 	// key by hashing.
 	//
-	// This can result in collisions (two module paths hashing to the same key),
+	// This can result in collisions (two names hashing to the same key),
 	// but they are unlikely and at worst will slow things down a bit.
 	//
 	// We use the FNV hash algorithm from the standard library. It fits into 64
 	// bits unlike a crypto hash, and is stable across processes, unlike
 	// hash/maphash.
 	hasher := fnv.New64()
-	io.WriteString(hasher, modulePath) // Writing to a hash.Hash never returns an error.
+	io.WriteString(hasher, name) // Writing to a hash.Hash never returns an error.
 	h := int64(hasher.Sum64())
 	if !database.QueryLoggingDisabled {
-		log.Debugf(ctx, "locking %s (%d) ...", modulePath, h)
+		log.Debugf(ctx, "locking %s (%d) ...", name, h)
 	}
 	// See https://www.postgresql.org/docs/11/functions-admin.html#FUNCTIONS-ADVISORY-LOCKS.
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, h); err != nil {
 		return err
 	}
 	if !database.QueryLoggingDisabled {
-		log.Debugf(ctx, "locking %s (%d) succeeded", modulePath, h)
+		log.Debugf(ctx, "locking %s (%d) succeeded", name, h)
 	}
 	return nil
 }

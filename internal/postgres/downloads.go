@@ -18,6 +18,7 @@ import (
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/database"
 	"golang.org/x/pkgsite/internal/derrors"
+	"golang.org/x/pkgsite/internal/log"
 	"golang.org/x/pkgsite/internal/middleware/stats"
 )
 
@@ -261,9 +262,10 @@ func (db *DB) IgnoredDownloadModulePaths(ctx context.Context, modulePaths []stri
 }
 
 // UpsertModuleDownloads inserts or updates download counts in module_downloads.
-// Any module paths not already present in the paths table are inserted.
+// Any module paths not already present in the paths table are inserted, and
+// missing yearly partitions of module_downloads are created automatically.
 // It returns a derrors.InvalidArgument error if any entry has an invalid date
-// or if infos contains duplicate (ModulePath, Date) pairs.
+// (or a year outside [1, 9998]) or if infos contains duplicate (ModulePath, Date) pairs.
 func (db *DB) UpsertModuleDownloads(ctx context.Context, infos []DownloadInfo) (err error) {
 	defer derrors.WrapStack(&err, "UpsertModuleDownloads(ctx, [%d infos])", len(infos))
 
@@ -277,9 +279,11 @@ func (db *DB) UpsertModuleDownloads(ctx context.Context, infos []DownloadInfo) (
 	}
 	seenKeys := make(map[key]bool, len(infos))
 	seenPaths := make(map[string]bool, len(infos))
+	seenYears := map[int]bool{}
 	paths := make([]string, 0, len(infos))
+	var years []int
 	for _, info := range infos {
-		if !info.Date.IsValid() {
+		if !info.Date.IsValid() || info.Date.Year < 1 || info.Date.Year > 9998 {
 			return fmt.Errorf("invalid date %s for module %q: %w", info.Date, info.ModulePath, derrors.InvalidArgument)
 		}
 		k := key{info.ModulePath, info.Date}
@@ -290,6 +294,19 @@ func (db *DB) UpsertModuleDownloads(ctx context.Context, infos []DownloadInfo) (
 		if !seenPaths[info.ModulePath] {
 			seenPaths[info.ModulePath] = true
 			paths = append(paths, info.ModulePath)
+		}
+		if !seenYears[info.Date.Year] {
+			seenYears[info.Date.Year] = true
+			years = append(years, info.Date.Year)
+		}
+	}
+	slices.Sort(years)
+
+	// Ensure partitions exist before inserting paths or rows so a partition
+	// creation error does not leave orphaned rows in paths.
+	for _, year := range years {
+		if err := db.ensureModuleDownloadsPartition(ctx, year); err != nil {
+			return err
 		}
 	}
 
@@ -306,8 +323,6 @@ func (db *DB) UpsertModuleDownloads(ctx context.Context, infos []DownloadInfo) (
 	if err != nil {
 		return err
 	}
-
-	// TODO(jba): create new partition if necessary.
 
 	return db.db.Transact(ctx, sql.LevelDefault, func(tx *database.DB) error {
 		// Reusing row across calls is safe because pgx's CopyFrom encodes each
@@ -330,6 +345,68 @@ func (db *DB) UpsertModuleDownloads(ctx context.Context, infos []DownloadInfo) (
 		conflictColumns := []string{"module_path_id", "date"}
 		return tx.CopyUpsert(ctx, "module_downloads", columns, src, conflictColumns, "")
 	})
+}
+
+// ensureModuleDownloadsPartition ensures that a yearly partition of
+// module_downloads exists for year, covering [YYYY-01-01, (YYYY+1)-01-01).
+//
+// Checking pg_inherits first avoids acquiring any DDL lock on module_downloads
+// on the common path where the partition already exists. When a new partition
+// must be created, a transaction-scoped advisory lock serializes concurrent
+// callers for the same year because PostgreSQL's CREATE TABLE IF NOT EXISTS can
+// otherwise race on pg_type_typname_nsp_index.
+func (db *DB) ensureModuleDownloadsPartition(ctx context.Context, year int) (err error) {
+	defer derrors.WrapStack(&err, "ensureModuleDownloadsPartition(ctx, %d)", year)
+
+	partName := fmt.Sprintf("module_downloads_%04d", year)
+	exists, err := hasModuleDownloadsPartition(ctx, db.db, partName)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+
+	return db.db.Transact(ctx, sql.LevelDefault, func(tx *database.DB) error {
+		if err := lock(ctx, tx, partName); err != nil {
+			return err
+		}
+		exists, err := hasModuleDownloadsPartition(ctx, tx, partName)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		stmt := fmt.Sprintf(
+			`CREATE TABLE IF NOT EXISTS %s PARTITION OF module_downloads FOR VALUES FROM ('%04d-01-01') TO ('%04d-01-01')`,
+			partName, year, year+1,
+		)
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			return err
+		}
+		log.Infof(ctx, "created partition %s of module_downloads", partName)
+		return nil
+	})
+}
+
+// hasModuleDownloadsPartition reports whether partName is an existing partition
+// of module_downloads.
+func hasModuleDownloadsPartition(ctx context.Context, db *database.DB, partName string) (bool, error) {
+	var exists bool
+	const query = `
+		SELECT EXISTS (
+			SELECT 1
+			FROM pg_inherits i
+			JOIN pg_class c ON c.oid = i.inhrelid
+			WHERE i.inhparent = 'module_downloads'::regclass
+			  AND c.relname = $1
+		)
+	`
+	if err := db.QueryRow(ctx, query, partName).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
 }
 
 // GetModuleDownloads returns the 30-day download total, rank, and

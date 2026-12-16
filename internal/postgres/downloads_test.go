@@ -7,6 +7,7 @@ package postgres
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/derrors"
 	"golang.org/x/pkgsite/internal/testing/sample"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestUpsertModuleDownloadState(t *testing.T) {
@@ -651,5 +653,119 @@ func TestIgnoredDownloadModulePaths(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("IgnoredDownloadModulePaths mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestUpsertModuleDownloadsCreatesPartition(t *testing.T) {
+	t.Parallel()
+	testDB, release := acquire(t)
+	defer release()
+	ctx := t.Context()
+
+	dropTestPartitions := func() {
+		// Drop extra partitions before release() returns testDB to the pool so
+		// repeated test runs start with only the migration-created partitions.
+		const q = `DROP TABLE IF EXISTS module_downloads_2027, module_downloads_2028, module_downloads_2029`
+		if _, err := testDB.db.Exec(ctx, q); err != nil {
+			t.Errorf("dropping test partitions: %v", err)
+		}
+	}
+	dropTestPartitions()
+	defer dropTestPartitions()
+
+	checkPartition := func(name string, want bool) {
+		t.Helper()
+		got, err := hasModuleDownloadsPartition(ctx, testDB.db, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("hasModuleDownloadsPartition(%q) = %v, want %v", name, got, want)
+		}
+	}
+
+	checkPartition("module_downloads_2026", true)
+	checkPartition("module_downloads_2027", false)
+	checkPartition("module_downloads_2028", false)
+	checkPartition("module_downloads_2029", false)
+
+	// Upsert spanning an existing partition (2026) and two missing ones (2027, 2028).
+	d2026 := civil.Date{Year: 2026, Month: 12, Day: 31}
+	d2027 := civil.Date{Year: 2027, Month: 1, Day: 1}
+	d2028 := civil.Date{Year: 2028, Month: 6, Day: 15}
+	if err := testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+		{ModulePath: "example.com/a", Date: d2026, Downloads: 100, UniqueIPs: 10},
+		{ModulePath: "example.com/a", Date: d2027, Downloads: 200, UniqueIPs: 20},
+		{ModulePath: "example.com/a", Date: d2028, Downloads: 300, UniqueIPs: 30},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	checkPartition("module_downloads_2027", true)
+	checkPartition("module_downloads_2028", true)
+
+	// Updating an existing row in the newly created partition exercises both
+	// the existing-partition fast path and the inherited PRIMARY KEY upsert.
+	if err := testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+		{ModulePath: "example.com/a", Date: d2027, Downloads: 250, UniqueIPs: 25},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify 30-day aggregation works across the 2026/2027 partition boundary.
+	if err := testDB.UpsertModuleDownloadState(ctx, d2027, 200, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpdateModuleDownloads30d(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gotDL, err := testDB.GetModuleDownloads(ctx, "example.com/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotDL.Downloads30d != 350 {
+		t.Errorf("Downloads30d across year boundary = %d, want 350", gotDL.Downloads30d)
+	}
+
+	// Concurrent upserts for the same missing year must not race on CREATE TABLE.
+	d2029 := civil.Date{Year: 2029, Month: 3, Day: 1}
+	const numConcurrent = 8
+	var g errgroup.Group
+	for i := range numConcurrent {
+		g.Go(func() error {
+			return testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+				{
+					ModulePath: fmt.Sprintf("example.com/concurrent%d", i),
+					Date:       d2029,
+					Downloads:  int64(i + 1),
+					UniqueIPs:  1,
+				},
+			})
+		})
+	}
+	if err := g.Wait(); err != nil {
+		t.Fatalf("concurrent partition creation failed: %v", err)
+	}
+	checkPartition("module_downloads_2029", true)
+
+	var count2029 int
+	if err := testDB.db.QueryRow(ctx, `SELECT count(*) FROM module_downloads_2029`).Scan(&count2029); err != nil {
+		t.Fatal(err)
+	}
+	if count2029 != numConcurrent {
+		t.Errorf("module_downloads_2029 row count = %d, want %d", count2029, numConcurrent)
+	}
+
+	// Reject years outside [1, 9998].
+	for _, bad := range []civil.Date{
+		{Year: 0, Month: 1, Day: 1},
+		{Year: -1, Month: 1, Day: 1},
+		{Year: 9999, Month: 1, Day: 1},
+	} {
+		err := testDB.UpsertModuleDownloads(ctx, []DownloadInfo{
+			{ModulePath: "example.com/badyear", Date: bad, Downloads: 1, UniqueIPs: 1},
+		})
+		if !errors.Is(err, derrors.InvalidArgument) {
+			t.Errorf("UpsertModuleDownloads(year=%d): got %v, want InvalidArgument", bad.Year, err)
+		}
 	}
 }
