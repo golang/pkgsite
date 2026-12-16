@@ -9,10 +9,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"cloud.google.com/go/civil"
 	"github.com/jackc/pgx/v5"
+	"github.com/lib/pq"
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/database"
 	"golang.org/x/pkgsite/internal/derrors"
@@ -27,6 +29,10 @@ var MinDownloadDate = civil.Date{Year: 2025, Month: 11, Day: 1}
 
 // failureRetryAge is the minimum age of a failed download state before it is retried.
 const failureRetryAge = 18 * time.Hour
+
+// ignoredModuleMinAge is the minimum age of a broken (4xx) version in
+// module_version_states before a module path's download counts are ignored.
+const ignoredModuleMinAge = 7 * 24 * time.Hour
 
 // DownloadInfo holds daily download and unique IP counts for a module.
 type DownloadInfo struct {
@@ -120,6 +126,138 @@ func (db *DB) UpdateModuleDownloads30d(ctx context.Context) (err error) {
 
 	_, err = db.db.Exec(ctx, `REFRESH MATERIALIZED VIEW CONCURRENTLY module_downloads_30d`)
 	return err
+}
+
+// ignoredModulePathsBatchSize is the maximum number of module paths queried
+// per statement in IgnoredDownloadModulePaths.
+const ignoredModulePathsBatchSize = 10000
+
+// IgnoredDownloadModulePaths returns the subset of modulePaths whose download
+// counts should be ignored because pkgsite is unlikely to ever serve them.
+//
+// Policy:
+// Download counts must be recorded for modules pkgsite knows nothing about
+// (they may be indexed later) and for modules that pkgsite has processed or may
+// still process. A module path is ignored if and only if:
+//   - it has no version in the modules table,
+//   - it has no unprocessed (status = 0) or retryable (status >= 500) version
+//     in module_version_states, and
+//   - it has at least one broken (4xx) version in module_version_states whose
+//     COALESCE(last_processed_at, created_at) is older than ignoredModuleMinAge
+//     (7 days).
+//
+// COALESCE(last_processed_at, created_at) is used because excluded modules
+// (status 403) inserted from the index via initialStatusAndReason are never
+// processed and leave last_processed_at NULL.
+//
+// Query design:
+// Directly aggregating all module_version_states rows for each input path is
+// too slow at scale because persistently failing forks and wrong-case paths
+// (491 AlternativeModule, 403 Excluded, 490 BadModule) can accumulate 10,000+
+// versions in module_version_states, causing tens of thousands of random heap
+// reads per batch. Instead, this method relies on three pkgsite invariants so
+// that every per-module probe stops at the first matching row:
+//
+//  1. Unprocessed and retryable paths (pendingQuery, run once per call):
+//     Using idx_module_version_states_status, we collect distinct module paths
+//     with status = 0 or status >= 500, excluding 520 (ReprocessStatusOK) and
+//     521 (ReprocessHasIncompletePackages). Excluding 520/521 keeps this scan
+//     tiny even during a bulk reprocess of millions of good modules, while
+//     those modules remain protected by step 2 because reprocessing does not
+//     delete them from the modules table.
+//  2. Existing modules (not_in_modules CTE, per batch):
+//     InsertModule populates the modules table before UpdateModuleVersionState
+//     writes status 200/290, and DeleteModule removes rows from modules when
+//     versions are deleted or cleaned (493). Checking NOT EXISTS against
+//     modules via idx_modules_module_path_text_pattern_ops (an Index Only Scan)
+//     therefore eliminates all modules with a 200/290 (or 520/521) version
+//     before touching module_version_states. MATERIALIZED ensures PostgreSQL
+//     filters out existing modules before probing module_version_states_pkey.
+//  3. Broken-version age check (EXISTS on module_version_states_pkey):
+//     For the remaining candidate paths (absent from modules and having no
+//     status = 0 or retryable >= 500 row), an EXISTS probe for a 4xx row older
+//     than ignoredModuleMinAge stops on the very first qualifying row. Unknown
+//     modules have no rows in module_version_states (not ignored), and newly
+//     failing modules have no row older than ignoredModuleMinAge (not ignored).
+func (db *DB) IgnoredDownloadModulePaths(ctx context.Context, modulePaths []string) (_ map[string]bool, err error) {
+	defer derrors.WrapStack(&err, "IgnoredDownloadModulePaths(ctx, [%d paths])", len(modulePaths))
+
+	ignored := map[string]bool{}
+	if len(modulePaths) == 0 {
+		return ignored, nil
+	}
+
+	// Step 1: collect all module paths that have an unprocessed (0) or
+	// retryable (>= 500, excluding 520/521) version in module_version_states.
+	// Using literal range bounds lets PostgreSQL apply exact histogram stats on
+	// idx_module_version_states_status and skip bulk 520/521 reprocess rows.
+	pending := map[string]bool{}
+	const pendingQuery = `
+		SELECT DISTINCT module_path
+		FROM module_version_states
+		WHERE status = 0
+		   OR (status >= 500 AND status < 520)
+		   OR status > 521
+	`
+	if err := db.db.RunQuery(ctx, pendingQuery, func(rows *sql.Rows) error {
+		var modPath string
+		if err := rows.Scan(&modPath); err != nil {
+			return err
+		}
+		pending[modPath] = true
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	candidates := make([]string, 0, len(modulePaths))
+	seen := make(map[string]bool, len(modulePaths))
+	for _, mp := range modulePaths {
+		if pending[mp] || seen[mp] {
+			continue
+		}
+		seen[mp] = true
+		candidates = append(candidates, mp)
+	}
+	if len(candidates) == 0 {
+		return ignored, nil
+	}
+
+	// Steps 2 & 3: eliminate paths present in modules, then check whether at
+	// least one 4xx row in module_version_states is older than ignoredModuleMinAge.
+	const batchQuery = `
+		WITH not_in_modules AS MATERIALIZED (
+			SELECT r.module_path
+			FROM UNNEST($1::text[]) AS r(module_path)
+			WHERE NOT EXISTS (
+				SELECT 1 FROM modules m WHERE m.module_path = r.module_path
+			)
+		)
+		SELECT n.module_path
+		FROM not_in_modules n
+		WHERE EXISTS (
+			SELECT 1 FROM module_version_states mvs
+			WHERE mvs.module_path = n.module_path
+			  AND mvs.status >= 400 AND mvs.status < 500
+			  AND COALESCE(mvs.last_processed_at, mvs.created_at) < CURRENT_TIMESTAMP - make_interval(secs => $2)
+		)
+	`
+	collect := func(rows *sql.Rows) error {
+		var modPath string
+		if err := rows.Scan(&modPath); err != nil {
+			return err
+		}
+		ignored[modPath] = true
+		return nil
+	}
+
+	minAgeSecs := ignoredModuleMinAge.Seconds()
+	for batch := range slices.Chunk(candidates, ignoredModulePathsBatchSize) {
+		if err := db.db.RunQuery(ctx, batchQuery, collect, pq.Array(batch), minAgeSecs); err != nil {
+			return nil, err
+		}
+	}
+	return ignored, nil
 }
 
 // UpsertModuleDownloads inserts or updates download counts in module_downloads.

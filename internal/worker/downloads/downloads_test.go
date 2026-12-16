@@ -5,15 +5,18 @@
 package downloads
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -22,6 +25,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/pkgsite/internal/derrors"
 	"golang.org/x/pkgsite/internal/postgres"
+	"golang.org/x/pkgsite/internal/testing/sample"
 	"golang.org/x/pkgsite/internal/worker/downloads/fakestorage"
 	"google.golang.org/api/googleapi"
 )
@@ -550,6 +554,110 @@ func TestUpdateDownloadInfoPermanentFailure(t *testing.T) {
 	}
 }
 
+func TestUpdateDownloadInfoFilterIgnoredModules(t *testing.T) {
+	ctx := t.Context()
+	defer postgres.ResetTestDB(testDB, t)
+
+	insertMVS := func(modPath, ver string, status, lastProcessedDays, createdDays int) {
+		t.Helper()
+		var lastProcessed any
+		if lastProcessedDays >= 0 {
+			lastProcessed = time.Now().Add(-time.Duration(lastProcessedDays) * 24 * time.Hour)
+		}
+		createdAt := time.Now().Add(-time.Duration(createdDays) * 24 * time.Hour)
+		const q = `
+			INSERT INTO module_version_states
+				(module_path, version, status, sort_version, incompatible, last_processed_at, created_at)
+			VALUES ($1, $2, $3, $2, false, $4, $5)
+		`
+		if _, err := testDB.Underlying().Exec(ctx, q, modPath, ver, status, lastProcessed, createdAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Kept: in modules table.
+	testDB.MustInsertModule(t, sample.Module("example.com/good", "v1.0.0", ""))
+	insertMVS("example.com/good", "v1.0.0", 200, 10, 10)
+	// Kept: unknown (absent from both modules and module_version_states).
+	// Kept: broken 491, but only 2 days old.
+	insertMVS("example.com/recent491", "v1.0.0", 491, 2, 2)
+	// Kept: old 490 plus retryable 500.
+	insertMVS("example.com/has500", "v1.0.0", 490, 10, 10)
+	insertMVS("example.com/has500", "v1.1.0", 500, 10, 10)
+
+	// Ignored: old 491 (> 7 days).
+	insertMVS("example.com/broken491", "v1.0.0", 491, 10, 10)
+	// Ignored: index-excluded 403 with NULL last_processed_at and created_at > 7 days.
+	insertMVS("example.com/excluded403", "v1.0.0", 403, -1, 10)
+
+	d20 := civil.Date{Year: 2026, Month: 10, Day: 20}
+	d21 := civil.Date{Year: 2026, Month: 10, Day: 21}
+	today := civil.Date{Year: 2026, Month: 10, Day: 22}
+	fsys := fstest.MapFS{
+		"date=2026-10-20/counts-00000-of-00001.csv": {
+			Data: []byte(validHeader +
+				"example.com/good,,1,100,1,10\n" +
+				"example.com/unknown,,1,110,1,11\n" +
+				"example.com/recent491,,1,120,1,12\n" +
+				"example.com/has500,,1,130,1,13\n" +
+				"example.com/broken491,,1,200,1,20\n" +
+				"example.com/excluded403,,1,210,1,21\n"),
+		},
+		"date=2026-10-21/counts-00000-of-00001.csv": {
+			Data: []byte(validHeader +
+				"example.com/broken491,,1,50,1,5\n" +
+				"example.com/excluded403,,1,60,1,6\n"),
+		},
+	}
+
+	var logBuf syncBuffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	if err := updateDownloadInfoForDate(ctx, testDB, fsys, d20, today); err != nil {
+		t.Fatal(err)
+	}
+
+	wantInfos := []postgres.DownloadInfo{
+		{ModulePath: "example.com/good", Date: d20, Downloads: 100, UniqueIPs: 10},
+		{ModulePath: "example.com/has500", Date: d20, Downloads: 130, UniqueIPs: 13},
+		{ModulePath: "example.com/recent491", Date: d20, Downloads: 120, UniqueIPs: 12},
+		{ModulePath: "example.com/unknown", Date: d20, Downloads: 110, UniqueIPs: 11},
+	}
+	if diff := cmp.Diff(wantInfos, readDBDownloads(t)); diff != "" {
+		t.Errorf("module_downloads mismatch (-want +got):\n%s", diff)
+	}
+	// Ignored modules should not be inserted into the paths table.
+	var ignoredPathCount int
+	if err := testDB.Underlying().QueryRow(ctx,
+		`SELECT count(*) FROM paths WHERE path IN ('example.com/broken491', 'example.com/excluded403')`).Scan(&ignoredPathCount); err != nil {
+		t.Fatal(err)
+	}
+	if ignoredPathCount != 0 {
+		t.Errorf("ignored modules inserted %d rows into paths, want 0", ignoredPathCount)
+	}
+
+	wantSummaryLog := "download info for 2026-10-20: processing 4, ignoring 2"
+	if !strings.Contains(logBuf.String(), wantSummaryLog) {
+		t.Errorf("logs missing %q:\n%s", wantSummaryLog, logBuf.String())
+	}
+
+	// Date where every CSV module is ignored still succeeds with status 200.
+	logBuf.Reset()
+	if err := updateDownloadInfoForDate(ctx, testDB, fsys, d21, today); err != nil {
+		t.Fatal(err)
+	}
+	status, errMsg := readDBState(t, d21)
+	if status != http.StatusOK || errMsg != "" {
+		t.Errorf("all-ignored date state = (%d, %q), want (%d, \"\")", status, errMsg, http.StatusOK)
+	}
+	wantAllIgnoredSummary := "download info for 2026-10-21: processing 0, ignoring 2"
+	if !strings.Contains(logBuf.String(), wantAllIgnoredSummary) {
+		t.Errorf("logs missing %q:\n%s", wantAllIgnoredSummary, logBuf.String())
+	}
+}
+
 func TestUpdateDownloadInfo(t *testing.T) {
 	ctx := t.Context()
 	defer postgres.ResetTestDB(testDB, t)
@@ -817,4 +925,30 @@ func readDBState(t *testing.T, d civil.Date) (int, string) {
 		t.Fatal(err)
 	}
 	return status, errMsg
+}
+
+// syncBuffer is a concurrency-safe bytes.Buffer for capturing global log output
+// in tests while background goroutines (such as postgres.RunDBTests's poller)
+// may also write to the standard logger.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
 }

@@ -137,6 +137,10 @@ func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS,
 		if len(infos) == 0 {
 			return http.StatusNotFound, errors.New("no download records")
 		}
+		infos, err = filterDownloadInfo(ctx, db, date, infos)
+		if err != nil {
+			return errorStatus(err), err
+		}
 		if err := db.UpsertModuleDownloads(ctx, infos); err != nil {
 			return errorStatus(err), err
 		}
@@ -161,6 +165,32 @@ func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS,
 	}
 	stateErr := db.UpsertModuleDownloadState(ctx, date, status, errMsg)
 	return errors.Join(runErr, stateErr)
+}
+
+// filterDownloadInfo drops download counts for module paths that pkgsite is
+// unlikely to ever serve (see postgres.DB.IgnoredDownloadModulePaths for the
+// exact criteria), and logs per-date processing and ignoring counts.
+func filterDownloadInfo(ctx context.Context, db *postgres.DB, date civil.Date, infos []postgres.DownloadInfo) ([]postgres.DownloadInfo, error) {
+	paths := make([]string, len(infos))
+	for i, info := range infos {
+		paths[i] = info.ModulePath
+	}
+	ignore, err := db.IgnoredDownloadModulePaths(ctx, paths)
+	if err != nil {
+		return nil, err
+	}
+
+	filtered := make([]postgres.DownloadInfo, 0, len(infos))
+	var ignored int
+	for _, info := range infos {
+		if ignore[info.ModulePath] {
+			ignored++
+			continue
+		}
+		filtered = append(filtered, info)
+	}
+	log.Infof(ctx, "download info for %s: processing %d, ignoring %d", date, len(filtered), ignored)
+	return filtered, nil
 }
 
 // errorStatus returns the HTTP or derrors status code to record for err.

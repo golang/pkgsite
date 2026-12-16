@@ -15,6 +15,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/derrors"
+	"golang.org/x/pkgsite/internal/testing/sample"
 )
 
 func TestUpsertModuleDownloadState(t *testing.T) {
@@ -546,5 +547,109 @@ func TestGetModuleDownloadsBucketBoundaries(t *testing.T) {
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
 		t.Errorf("GetModuleDownloads mismatch (-want +got):\n%s", diff)
+	}
+}
+
+func TestIgnoredDownloadModulePaths(t *testing.T) {
+	t.Parallel()
+	testDB, release := acquire(t)
+	defer release()
+	ctx := t.Context()
+
+	// Empty input returns an empty map.
+	got, err := testDB.IgnoredDownloadModulePaths(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Errorf("empty input: got %v, want empty", got)
+	}
+
+	// insertMVS inserts a module_version_states row. A negative lastProcessedDays
+	// leaves last_processed_at NULL (matching index-excluded 403 and unprocessed rows).
+	insertMVS := func(modPath, ver string, status, lastProcessedDays, createdDays int) {
+		t.Helper()
+		var lastProcessed any
+		if lastProcessedDays >= 0 {
+			lastProcessed = time.Now().Add(-time.Duration(lastProcessedDays) * 24 * time.Hour)
+		}
+		createdAt := time.Now().Add(-time.Duration(createdDays) * 24 * time.Hour)
+		const q = `
+			INSERT INTO module_version_states
+				(module_path, version, status, sort_version, incompatible, last_processed_at, created_at)
+			VALUES ($1, $2, $3, $2, false, $4, $5)
+		`
+		if _, err := testDB.db.Exec(ctx, q, modPath, ver, status, lastProcessed, createdAt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// In modules table alongside an old 4xx version -> kept.
+	testDB.MustInsertModule(t, sample.Module("example.com/inmodules", "v1.0.0", ""))
+	insertMVS("example.com/inmodules", "v1.0.0", 200, 10, 10)
+	insertMVS("example.com/inmodules", "v0.9.0", 490, 10, 10)
+
+	// In modules table undergoing bulk reprocessing (520/521) with an old 4xx -> kept.
+	testDB.MustInsertModule(t, sample.Module("example.com/reprocessing", "v1.0.0", ""))
+	insertMVS("example.com/reprocessing", "v1.0.0", derrors.ToStatus(derrors.ReprocessStatusOK), 10, 10)
+	insertMVS("example.com/reprocessing", "v0.9.0", 493, 10, 10)
+
+	// Old 4xx plus an unprocessed (status = 0) version -> kept.
+	insertMVS("example.com/haszero", "v1.0.0", 491, 10, 10)
+	insertMVS("example.com/haszero", "v1.1.0", 0, -1, 1)
+
+	// Old 4xx plus a retryable 5xx version (both < 520 and > 521) -> kept.
+	insertMVS("example.com/has500", "v1.0.0", 491, 10, 10)
+	insertMVS("example.com/has500", "v1.1.0", 500, 10, 10)
+	insertMVS("example.com/has550", "v1.0.0", 491, 10, 10)
+	insertMVS("example.com/has550", "v1.1.0", derrors.ToStatus(derrors.ProxyTimedOut), 10, 10)
+
+	// Only retryable 500 (> 7 days old) -> kept.
+	insertMVS("example.com/only500", "v1.0.0", 500, 10, 10)
+
+	// All 4xx, but processed within the last 7 days -> kept.
+	insertMVS("example.com/recent4xx", "v1.0.0", 491, 6, 10)
+
+	// 403 Excluded with NULL last_processed_at and created_at within 7 days -> kept.
+	insertMVS("example.com/recent403null", "v1.0.0", 403, -1, 6)
+
+	// All 4xx with at least one version processed > 7 days ago (even with a newer 4xx) -> ignored.
+	insertMVS("example.com/old4xx", "v1.0.0", 491, 8, 8)
+	insertMVS("example.com/old4xx", "v1.1.0", 490, 1, 1)
+
+	// 403 Excluded with NULL last_processed_at and created_at > 7 days ago -> ignored.
+	insertMVS("example.com/old403null", "v1.0.0", 403, -1, 8)
+
+	// All 493 Cleaned > 7 days ago and absent from modules -> ignored.
+	insertMVS("example.com/cleaned", "v1.0.0", 493, 8, 8)
+
+	// Broken module not present in input slice -> must not appear in result.
+	insertMVS("example.com/unrequested", "v1.0.0", 490, 10, 10)
+
+	got, err = testDB.IgnoredDownloadModulePaths(ctx, []string{
+		"example.com/unknown", // absent from both tables -> kept
+		"example.com/inmodules",
+		"example.com/reprocessing",
+		"example.com/haszero",
+		"example.com/has500",
+		"example.com/has550",
+		"example.com/only500",
+		"example.com/recent4xx",
+		"example.com/recent403null",
+		"example.com/old4xx",
+		"example.com/old4xx", // duplicate input path
+		"example.com/old403null",
+		"example.com/cleaned",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"example.com/old4xx":     true,
+		"example.com/old403null": true,
+		"example.com/cleaned":    true,
+	}
+	if diff := cmp.Diff(want, got); diff != "" {
+		t.Errorf("IgnoredDownloadModulePaths mismatch (-want +got):\n%s", diff)
 	}
 }
