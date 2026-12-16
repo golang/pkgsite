@@ -165,11 +165,11 @@ func updateDownloadInfoForDate(ctx context.Context, db *postgres.DB, fsys fs.FS,
 	if runErr != nil {
 		errMsg = runErr.Error()
 		if today.DaysSince(date) >= maxRetryDays {
-			priorTries, err := db.ModuleDownloadTries(ctx, date)
-			if err != nil {
+			state, err := db.GetModuleDownloadState(ctx, date)
+			if err != nil && !errors.Is(err, derrors.NotFound) {
 				return errors.Join(runErr, err)
 			}
-			if priorTries >= minRetries {
+			if state != nil && state.Tries >= minRetries {
 				status = derrors.ToStatus(derrors.PermanentFailure)
 			}
 		}

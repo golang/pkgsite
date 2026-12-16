@@ -406,12 +406,8 @@ func TestUpdateDownloadInfoForDate(t *testing.T) {
 	if err := updateDownloadInfoForDate(cctx, testDB, fsys, dCancel, today); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled: got %v, want context.Canceled", err)
 	}
-	var count int
-	if err := testDB.Underlying().QueryRow(ctx, `SELECT count(*) FROM module_download_states WHERE date = $1`, dCancel).Scan(&count); err != nil {
-		t.Fatal(err)
-	}
-	if count != 0 {
-		t.Errorf("canceled date %s wrote %d state rows, want 0", dCancel, count)
+	if got, err := testDB.GetModuleDownloadState(ctx, dCancel); !errors.Is(err, derrors.NotFound) {
+		t.Errorf("canceled date %s: GetModuleDownloadState = (%+v, %v), want derrors.NotFound", dCancel, got, err)
 	}
 }
 
@@ -541,12 +537,12 @@ func TestUpdateDownloadInfoPermanentFailure(t *testing.T) {
 	if err := updateDownloadInfo(ctx, testDB, emptyFS, d.AddDays(maxRetryDays)); err != nil {
 		t.Fatalf("updateDownloadInfo unexpectedly retried permanently failed date: %v", err)
 	}
-	var tries int
-	if err := testDB.Underlying().QueryRow(ctx, `SELECT tries FROM module_download_states WHERE date = $1`, d).Scan(&tries); err != nil {
+	gotState, err := testDB.GetModuleDownloadState(ctx, d)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if tries != minRetries+1 {
-		t.Errorf("tries = %d, want %d (should not have retried)", tries, minRetries+1)
+	if gotState.Tries != minRetries+1 {
+		t.Errorf("tries = %d, want %d (should not have retried)", gotState.Tries, minRetries+1)
 	}
 
 	// A date < maxRetryDays old stays retriable even after minRetries+1 failures,
@@ -944,15 +940,11 @@ func readDBDownloads30d(t *testing.T) map[string]int64 {
 
 func readDBState(t *testing.T, d civil.Date) (int, string) {
 	t.Helper()
-	var (
-		status int
-		errMsg string
-	)
-	const q = `SELECT status, error FROM module_download_states WHERE date = $1`
-	if err := testDB.Underlying().QueryRow(t.Context(), q, d).Scan(&status, &errMsg); err != nil {
+	s, err := testDB.GetModuleDownloadState(t.Context(), d)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return status, errMsg
+	return s.Status, s.Error
 }
 
 // syncBuffer is a concurrency-safe bytes.Buffer for capturing global log output

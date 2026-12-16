@@ -14,6 +14,7 @@ import (
 
 	"cloud.google.com/go/civil"
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"golang.org/x/pkgsite/internal"
 	"golang.org/x/pkgsite/internal/derrors"
 	"golang.org/x/pkgsite/internal/testing/sample"
@@ -28,41 +29,42 @@ func TestUpsertModuleDownloadState(t *testing.T) {
 
 	date := civil.Date{Year: 2026, Month: 10, Day: 20}
 
+	// Missing date returns derrors.NotFound.
+	if got, err := testDB.GetModuleDownloadState(ctx, date); !errors.Is(err, derrors.NotFound) {
+		t.Fatalf("missing date: got (%+v, %v), want derrors.NotFound", got, err)
+	}
+
 	// Insert initial error state.
 	if err := testDB.UpsertModuleDownloadState(ctx, date, 500, "initial failure"); err != nil {
 		t.Fatal(err)
 	}
 
-	type stateRow struct {
-		Date   civil.Date
-		Status int
-		Error  string
-		Tries  int
+	got, err := testDB.GetModuleDownloadState(ctx, date)
+	if err != nil {
+		t.Fatal(err)
 	}
-	readState := func(d civil.Date) stateRow {
-		t.Helper()
-		var r stateRow
-		const q = `SELECT date, status, error, tries FROM module_download_states WHERE date = $1`
-		if err := testDB.db.QueryRow(ctx, q, d).Scan(&r.Date, &r.Status, &r.Error, &r.Tries); err != nil {
-			t.Fatal(err)
-		}
-		return r
-	}
-
-	got := readState(date)
-	want := stateRow{Date: date, Status: 500, Error: "initial failure", Tries: 1}
-	if diff := cmp.Diff(want, got); diff != "" {
+	want := &ModuleDownloadState{Date: date, Status: 500, Error: "initial failure", Tries: 1}
+	if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(ModuleDownloadState{}, "UpdatedAt")); diff != "" {
 		t.Errorf("mismatch after insert (-want +got):\n%s", diff)
+	}
+	if got.UpdatedAt.IsZero() {
+		t.Error("UpdatedAt is zero after insert")
 	}
 
 	// Update existing state to 200 OK.
 	if err := testDB.UpsertModuleDownloadState(ctx, date, 200, ""); err != nil {
 		t.Fatal(err)
 	}
-	got = readState(date)
-	want = stateRow{Date: date, Status: 200, Error: "", Tries: 2}
-	if diff := cmp.Diff(want, got); diff != "" {
+	got, err = testDB.GetModuleDownloadState(ctx, date)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = &ModuleDownloadState{Date: date, Status: 200, Error: "", Tries: 2}
+	if diff := cmp.Diff(want, got, cmpopts.IgnoreFields(ModuleDownloadState{}, "UpdatedAt")); diff != "" {
 		t.Errorf("mismatch after update (-want +got):\n%s", diff)
+	}
+	if got.UpdatedAt.IsZero() {
+		t.Error("UpdatedAt is zero after update")
 	}
 
 	// Reject invalid dates.
@@ -70,44 +72,8 @@ func TestUpsertModuleDownloadState(t *testing.T) {
 		if err := testDB.UpsertModuleDownloadState(ctx, bad, 200, ""); !errors.Is(err, derrors.InvalidArgument) {
 			t.Errorf("UpsertModuleDownloadState(%v): got %v, want InvalidArgument", bad, err)
 		}
-	}
-}
-
-func TestModuleDownloadTries(t *testing.T) {
-	t.Parallel()
-	testDB, release := acquire(t)
-	defer release()
-	ctx := t.Context()
-
-	date := civil.Date{Year: 2026, Month: 10, Day: 20}
-
-	// Missing date returns 0.
-	got, err := testDB.ModuleDownloadTries(ctx, date)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != 0 {
-		t.Errorf("missing date: got %d, want 0", got)
-	}
-
-	for i := range 3 {
-		want := i + 1
-		if err := testDB.UpsertModuleDownloadState(ctx, date, 500, "err"); err != nil {
-			t.Fatal(err)
-		}
-		got, err := testDB.ModuleDownloadTries(ctx, date)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != want {
-			t.Errorf("after %d upserts: got %d, want %d", want, got, want)
-		}
-	}
-
-	// Reject invalid dates.
-	for _, bad := range []civil.Date{{}, {Year: 2026, Month: 2, Day: 30}} {
-		if _, err := testDB.ModuleDownloadTries(ctx, bad); !errors.Is(err, derrors.InvalidArgument) {
-			t.Errorf("ModuleDownloadTries(%v): got %v, want InvalidArgument", bad, err)
+		if _, err := testDB.GetModuleDownloadState(ctx, bad); !errors.Is(err, derrors.InvalidArgument) {
+			t.Errorf("GetModuleDownloadState(%v): got %v, want InvalidArgument", bad, err)
 		}
 	}
 }

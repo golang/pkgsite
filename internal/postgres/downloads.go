@@ -43,6 +43,15 @@ type DownloadInfo struct {
 	UniqueIPs  int64
 }
 
+// ModuleDownloadState holds a row from the module_download_states table.
+type ModuleDownloadState struct {
+	Date      civil.Date
+	Status    int
+	Error     string
+	Tries     int
+	UpdatedAt time.Time
+}
+
 // UpsertModuleDownloadState inserts or updates a row in module_download_states for date,
 // setting tries to 1 on insert and incrementing tries on conflict.
 // It returns a derrors.InvalidArgument error if date is invalid.
@@ -66,25 +75,30 @@ func (db *DB) UpsertModuleDownloadState(ctx context.Context, date civil.Date, st
 	return err
 }
 
-// ModuleDownloadTries returns the recorded tries count for date in
-// module_download_states, or 0 if no row exists for date.
-// It returns a derrors.InvalidArgument error if date is invalid.
-func (db *DB) ModuleDownloadTries(ctx context.Context, date civil.Date) (_ int, err error) {
-	defer derrors.WrapStack(&err, "ModuleDownloadTries(ctx, %s)", date)
+// GetModuleDownloadState returns the module_download_states row for date.
+// It returns derrors.InvalidArgument if date is invalid and derrors.NotFound
+// if no row exists for date.
+func (db *DB) GetModuleDownloadState(ctx context.Context, date civil.Date) (_ *ModuleDownloadState, err error) {
+	defer derrors.WrapStack(&err, "GetModuleDownloadState(ctx, %s)", date)
 
 	if !date.IsValid() {
-		return 0, fmt.Errorf("invalid date %s: %w", date, derrors.InvalidArgument)
+		return nil, fmt.Errorf("invalid date %s: %w", date, derrors.InvalidArgument)
 	}
 
-	var tries int
-	err = db.db.QueryRow(ctx, `SELECT tries FROM module_download_states WHERE date = $1`, date.In(time.UTC)).Scan(&tries)
+	var s ModuleDownloadState
+	const query = `
+		SELECT date, status, error, tries, updated_at
+		FROM module_download_states
+		WHERE date = $1
+	`
+	err = db.db.QueryRow(ctx, query, date.In(time.UTC)).Scan(&s.Date, &s.Status, &s.Error, &s.Tries, &s.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+		return nil, derrors.NotFound
 	}
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return tries, nil
+	return &s, nil
 }
 
 // UpdateableDownloadDates returns the slice of dates eligible for download ingestion,
