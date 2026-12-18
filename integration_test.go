@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -164,10 +165,13 @@ func TestIntegration(t *testing.T) {
 				allBashEnv := append(dbEnv, "GO_BUILDER_NAME=", modeEnv+"=")
 				runCmdEnv(t, allBashEnv, "./all.bash", "test")
 			})
+			t.Run("SearchTest", func(t *testing.T) {
+				runSearchTest(t, dockerCmd)
+			})
 		} else {
 			runStage(t, "AllBash", "./devtools/docker/compose.sh", "run", "--rm", "allbash", "test")
+			runStage(t, "SearchTest", "./tests/search/run.sh")
 		}
-		runStage(t, "SearchTest", "./tests/search/run.sh")
 	})
 }
 
@@ -239,6 +243,84 @@ func startPostgres(t *testing.T, dockerCmd string) []string {
 		"GO_DISCOVERY_DATABASE_NAME=discovery-db",
 		"GO_DISCOVERY_LOG_LEVEL=info",
 		"GO_DISCOVERY_SERVE_STATS=true",
+	}
+}
+
+// runSearchTest runs the search integration tests directly on the host against
+// an ephemeral tmpfs PostgreSQL container, mirroring tests/search/run.sh without
+// multi-container compose networking.
+func runSearchTest(t *testing.T, dockerCmd string) {
+	dbEnv := startPostgres(t, dockerCmd)
+	env := slices.Concat(dbEnv, []string{
+		"GO_DISCOVERY_DATABASE_NAME=discovery_symbol_test",
+		"GO_DISCOVERY_CONFIG_DYNAMIC=tests/search/config.yaml",
+		"GO_DISCOVERY_DISABLE_TEMPORARY_BANNER=true",
+		"GO_DISCOVERY_CONFIG_BUCKET=",
+		"GO_DISCOVERY_REDIS_HOST=",
+		"PORT=",
+	})
+
+	runCmdEnv(t, env, "go", "run", "./devtools/cmd/db", "create")
+	runCmdEnv(t, env, "go", "run", "./devtools/cmd/db", "migrate")
+	runCmdEnv(t, env, "go", "run", "./devtools/cmd/seeddb", "-seed", "tests/search/seed.txt")
+
+	frontendBin := filepath.Join(t.TempDir(), "frontend")
+	runCmd(t, "go", "build", "-o", frontendBin, "./cmd/frontend")
+	addr := startFrontend(t, frontendBin, env)
+
+	runCmdEnv(t, env, "go", "run", "./tests/search", "-frontend", "http://"+addr)
+}
+
+// startFrontend starts the compiled frontend binary on a localhost ephemeral
+// port, waits until it accepts TCP connections, and kills it on test cleanup.
+func startFrontend(t *testing.T, bin string, extraEnv []string) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("picking frontend port: %v", err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(ctx, bin, "-host="+addr)
+	cmd.Env = append(os.Environ(), extraEnv...)
+	cmd.Stdout = t.Output()
+	cmd.Stderr = t.Output()
+	t.Logf("$ %s -host=%s", bin, addr)
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatalf("starting frontend: %v", err)
+	}
+
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer waitCancel()
+	for {
+		if conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(waitCtx, "tcp", addr); err == nil {
+			conn.Close()
+			return addr
+		}
+		select {
+		case <-done:
+			t.Fatalf("frontend exited before becoming ready: %v", waitErr)
+		case <-waitCtx.Done():
+			if err := t.Context().Err(); err != nil {
+				t.Fatalf("waiting for frontend: %v", err)
+			}
+			t.Fatalf("frontend did not become ready at %s within 60s", addr)
+		case <-time.After(250 * time.Millisecond):
+		}
 	}
 }
 
