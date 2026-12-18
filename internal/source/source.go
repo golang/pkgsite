@@ -282,8 +282,6 @@ func ModuleInfo(ctx context.Context, client *Client, modulePath, v string) (info
 		adjustGoRepoInfo(info, modulePath, version.IsPseudo(v))
 	}
 	return info, nil
-	// TODO(golang/go#39627): support launchpad.net, including the special case
-	// in cmd/go/internal/get/vcs.go.
 }
 
 func NewStdlibInfo(version string) (_ *Info, err error) {
@@ -529,7 +527,7 @@ var legacyTemplateMatches = []struct {
 	},
 	{
 		regexp.MustCompile(`/tree\{/dir\}/\{file\}#n\{line\}$`),
-		fdioURLTemplates, fdioTransformCommit,
+		cgitURLTemplates, cgitTransformCommit,
 	},
 }
 
@@ -664,8 +662,8 @@ var patterns = []struct {
 	},
 	{
 		pattern:         `^(?P<repo>git\.fd\.io/[a-z0-9A-Z_.\-]+)`,
-		templates:       fdioURLTemplates,
-		transformCommit: fdioTransformCommit,
+		templates:       cgitURLTemplates,
+		transformCommit: cgitTransformCommit,
 	},
 	{
 		pattern:   `^(?P<repo>git\.pirl\.io/[a-z0-9A-Z_.\-]+/[a-z0-9A-Z_.\-]+)`,
@@ -739,6 +737,11 @@ var patterns = []struct {
 		pattern:   `^(?P<repo>git\.apache\.org/[^.]+)(\.git|$)`,
 		templates: githubURLTemplates,
 	},
+	{
+		pattern:         `^(?P<repo>git\.launchpad\.net/.+?)(\.git(/|$)|$)`,
+		templates:       cgitURLTemplates,
+		transformCommit: cgitTransformCommit,
+	},
 	// General syntax for the go command. We can extract the repo and directory, but
 	// we don't know the URL templates.
 	// Must be last in this list.
@@ -770,7 +773,7 @@ func giteaTransformCommit(commit string, isHash bool) string {
 	return "tag/" + commit
 }
 
-func fdioTransformCommit(commit string, isHash bool) string {
+func cgitTransformCommit(commit string, isHash bool) string {
 	// hashes use "?id=", tags use "?h="
 	p := "h"
 	if isHash {
@@ -831,7 +834,7 @@ var (
 		Line:      "{repo}/-/blob/{commit}/{file}#L{line}",
 		Raw:       "{repo}/-/raw/{commit}/{file}",
 	}
-	fdioURLTemplates = urlTemplates{
+	cgitURLTemplates = urlTemplates{
 		Directory: "{repo}/tree/{dir}?{commit}",
 		File:      "{repo}/tree/{file}?{commit}",
 		Line:      "{repo}/tree/{file}?{commit}#n{line}",
