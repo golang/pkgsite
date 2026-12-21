@@ -23,7 +23,7 @@ The Go image version is parameterized in all Cloud Build files
 
 ```yaml
 substitutions:
-  _GO_VERSION: 1.27.5
+  _GO_VERSION: 1.28rc1
 ```
 
 This version is used by all Go build steps via `golang:$_GO_VERSION`.
