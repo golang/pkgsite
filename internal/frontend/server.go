@@ -415,6 +415,11 @@ func (s *Server) installDebugHandlers(handle func(string, http.Handler)) {
 
 // InstallFS adds path under the /files handler, serving the files in fsys.
 func (s *Server) InstallFS(path string, fsys fs.FS) {
+	if !strings.HasPrefix(path, "/") {
+		// A Windows path like C:/dir. Without the leading slash,
+		// ServeMux would take C: for the host.
+		path = "/" + path
+	}
 	s.fileMux.Handle("GET "+path+"/", http.StripPrefix(path, http.FileServer(http.FS(fsys))))
 }
 

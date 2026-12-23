@@ -300,16 +300,25 @@ func TestTagRoute(t *testing.T) {
 }
 
 func TestInstallFS(t *testing.T) {
-	s, handler := newTestServer(t, nil)
-	s.InstallFS("/a dir", os.DirFS("."))
-	// Request this file.
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest("GET", "/files/a%20dir/frontend_test.go", nil))
-	if w.Code != http.StatusOK {
-		t.Errorf("got status code = %d, want %d", w.Code, http.StatusOK)
-	}
-	if want := "TestInstallFS"; !strings.Contains(w.Body.String(), want) {
-		t.Errorf("body does not contain %q", want)
+	for _, test := range []struct {
+		name, path, url string
+	}{
+		{"unix", "/a dir", "/files/a%20dir/frontend_test.go"},
+		{"windows", "C:/a dir", "/files/C:/a%20dir/frontend_test.go"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, handler := newTestServer(t, nil)
+			s.InstallFS(test.path, os.DirFS("."))
+			// Request this file.
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequest("GET", test.url, nil))
+			if w.Code != http.StatusOK {
+				t.Errorf("got status code = %d, want %d", w.Code, http.StatusOK)
+			}
+			if want := "TestInstallFS"; !strings.Contains(w.Body.String(), want) {
+				t.Errorf("body does not contain %q", want)
+			}
+		})
 	}
 }
 
